@@ -6,7 +6,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from Backend import __version__
+from Backend import __version__, db
 from Backend.fastapi.security.permissions import OWNER_ONLY_SETTINGS
 from Backend.fastapi.themes import get_theme, theme_key
 from Backend.fastapi.routes.api_routes import (
