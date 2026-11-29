@@ -16,6 +16,7 @@ from Backend.helper.bounded import BoundedDict
 from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.modal import Episode, MovieSchema, QualityDetail, QualityPart, Season, TVShowSchema
 from Backend.helper.settings_manager import SettingsManager
+from Backend.helper.split_files import strip_part_suffix
 from Backend.helper.task_manager import delete_message
 from Backend.logger import LOGGER
 
@@ -1515,6 +1516,148 @@ class Database:
                         {"_id": doc["_id"]}, {"$set": {"seasons": doc["seasons"]}}
                     )
         return fixed
+
+    #----- One-off repair: entries that are parts of the same upload but were
+    #----- indexed as independent files (before caption-first split detection).
+    _PART_LABEL_RE = re.compile(
+        r"(?i)\b(?:parte|part|cd|disc|disk)\s*[-_. ]?\s*\d{1,3}\s*(?:\/|of|de)\s*\d{1,3}\b"
+    )
+    _MEDIA_EXT_RE = re.compile(r"(?i)\.(mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|zip)$")
+
+    @classmethod
+    def _merge_base(cls, name: str) -> Optional[str]:
+        value = strip_part_suffix((name or "").strip())
+        value = cls._PART_LABEL_RE.sub(" ", value)
+        value = cls._MEDIA_EXT_RE.sub("", value)
+        value = re.sub(r"[\s._\-]+", " ", value).strip().lower()
+        return value or None
+
+    async def _merge_quality_group(self, group: List[dict]) -> Optional[dict]:
+        """Fuse same-title entries into one split-quality entry with all parts."""
+        parts: List[dict] = []
+        for q in group:
+            if q.get("parts"):
+                parts.extend(q["parts"])
+                continue
+            try:
+                decoded = await decode_string(q.get("id"))
+            except Exception:
+                return None
+            if not isinstance(decoded, dict) or not decoded.get("chat_id") or not decoded.get("msg_id"):
+                return None
+            parts.append({
+                "part_number": len(parts) + 1,
+                "chat_id": int(decoded["chat_id"]),
+                "msg_id": int(decoded["msg_id"]),
+                "size_bytes": 0,
+            })
+
+        seen = set()
+        clean: List[dict] = []
+        for p in sorted(parts, key=lambda x: x.get("part_number") or 0):
+            key = (p.get("chat_id"), p.get("msg_id"))
+            if key in seen:
+                continue
+            seen.add(key)
+            clean.append({
+                "part_number": len(clean) + 1,
+                "chat_id": p.get("chat_id"),
+                "msg_id": p.get("msg_id"),
+                "size_bytes": p.get("size_bytes") or 0,
+            })
+        if not clean:
+            return None
+
+        # Prefer the cleanest label: no "Parte 1/2", no trailing part number.
+        def _name_score(q: dict) -> tuple:
+            name = (q.get("name") or "").strip()
+            has_label = 1 if self._PART_LABEL_RE.search(name) else 0
+            return (has_label, len(name))
+
+        best = min(group, key=_name_score)
+        quality = str(group[0].get("quality") or best.get("quality") or "")
+        group_key = f"{clean[0]['chat_id']}:{quality}:{self._merge_base(best.get('name') or '')}"
+        part_id, total_size = await self._build_part_id_and_size(clean, None)
+        return {
+            "quality": quality,
+            "id": part_id,
+            "name": best.get("name") or "",
+            "size": total_size,
+            "group_key": group_key,
+            "parts": clean,
+            "caption": best.get("caption"),
+        }
+
+    async def merge_split_duplicates(self) -> int:
+        merged_total = 0
+        for index in range(1, self.current_db_index + 1):
+            storage = self.dbs.get(f"storage_{index}")
+            if storage is None:
+                continue
+
+            async def fix_list(qualities: List[dict]) -> tuple[List[dict], int]:
+                if not qualities:
+                    return qualities, 0
+
+                def part_like(q: dict) -> bool:
+                    name = (q.get("name") or "").strip()
+                    if q.get("parts"):
+                        return True
+                    if self._PART_LABEL_RE.search(name):
+                        return True
+                    return strip_part_suffix(name) != name
+
+                groups: dict = {}
+                for q in qualities:
+                    if not part_like(q):
+                        continue
+                    base = self._merge_base(q.get("name") or "")
+                    if not base:
+                        continue
+                    key = (str(q.get("quality") or "").lower(), base)
+                    groups.setdefault(key, []).append(q)
+                changed = 0
+                result = list(qualities)
+                for key, group in groups.items():
+                    if len(group) < 2:
+                        continue
+                    info = await self._merge_quality_group(group)
+                    if not info:
+                        continue
+                    # Replace the first entry of the group, drop the rest.
+                    first = group[0]
+                    for pos, q in enumerate(result):
+                        if q is first:
+                            result[pos] = info
+                            break
+                    for q in group[1:]:
+                        result = [x for x in result if x is not q]
+                    changed += len(group) - 1
+                return result, changed
+
+            async for doc in storage["movie"].find({}, {"telegram": 1}):
+                new_list, changed = await fix_list(doc.get("telegram") or [])
+                if changed:
+                    await storage["movie"].update_one(
+                        {"_id": doc["_id"]}, {"$set": {"telegram": new_list}}
+                    )
+                    merged_total += changed
+
+            async for doc in storage["tv"].find({}, {"seasons": 1}):
+                seasons = doc.get("seasons") or []
+                total_changed = 0
+                for season in seasons:
+                    for ep in season.get("episodes") or []:
+                        new_list, changed = await fix_list(ep.get("telegram") or [])
+                        if changed:
+                            ep["telegram"] = new_list
+                            total_changed += changed
+                if total_changed:
+                    await storage["tv"].update_one(
+                        {"_id": doc["_id"]}, {"$set": {"seasons": seasons}}
+                    )
+                    merged_total += total_changed
+        return merged_total
 
     async def _delete_split_part(self, part: dict) -> None:
         try:

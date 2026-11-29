@@ -215,6 +215,24 @@ async def _startup():
 
     asyncio.create_task(_fix_quality_only_names())
 
+    #----- One-off: fuse split parts that were indexed as independent files
+    async def _merge_split_duplicates():
+        try:
+            state = await db.dbs["tracking"]["state"].find_one({"_id": "split_merge_fix"})
+            if state and state.get("done"):
+                return
+            count = await db.merge_split_duplicates()
+            await db.dbs["tracking"]["state"].update_one(
+                {"_id": "split_merge_fix"},
+                {"$set": {"done": True, "merged": count}},
+                upsert=True,
+            )
+            print(f"[STARTUP] Fused {count} split-part entries")
+        except Exception as e:
+            print(f"[STARTUP] split-merge fix skipped: {e}")
+
+    asyncio.create_task(_merge_split_duplicates())
+
 
 #----- Streaming and Stremio routers
 app.include_router(stream_router)
