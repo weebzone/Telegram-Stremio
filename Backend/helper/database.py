@@ -16,7 +16,11 @@ from Backend.helper.bounded import BoundedDict
 from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.modal import Episode, MovieSchema, QualityDetail, QualityPart, Season, TVShowSchema
 from Backend.helper.settings_manager import SettingsManager
-from Backend.helper.split_files import strip_part_suffix
+from Backend.helper.split_files import (
+    _CAPTION_META_TAIL_RE,
+    _CAPTION_PART_PATTERN,
+    strip_part_suffix,
+)
 from Backend.helper.task_manager import delete_message
 from Backend.logger import LOGGER
 
@@ -1532,6 +1536,29 @@ class Database:
         value = re.sub(r"[\s._\-]+", " ", value).strip().lower()
         return value or None
 
+    _SIZE_RE = re.compile(r"(?i)([\d.]+)\s*(b|kb|mb|gb|tb)\b")
+
+    @classmethod
+    def _size_to_bytes(cls, label: str) -> int:
+        match = cls._SIZE_RE.search(label or "")
+        if not match:
+            return 0
+        try:
+            value = float(match.group(1))
+        except ValueError:
+            return 0
+        mult = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, "tb": 1024 ** 4}
+        return int(value * mult[match.group(2).lower()])
+
+    @classmethod
+    def _clean_entry_name(cls, name: str) -> str:
+        """Drop caption noise ("Parte 1/2", "Calidad: 1080p Peso: 3.73 GB")."""
+        value = strip_part_suffix((name or "").strip())
+        value = _CAPTION_META_TAIL_RE.sub("", value)
+        value = _CAPTION_PART_PATTERN.sub("", value)
+        value = re.sub(r"\s{2,}", " ", value).strip(" -–—.")
+        return value
+
     async def _merge_quality_group(self, group: List[dict]) -> Optional[dict]:
         """Fuse same-title entries into one split-quality entry with all parts."""
         parts: List[dict] = []
@@ -1549,7 +1576,7 @@ class Database:
                 "part_number": len(parts) + 1,
                 "chat_id": int(decoded["chat_id"]),
                 "msg_id": int(decoded["msg_id"]),
-                "size_bytes": 0,
+                "size_bytes": self._size_to_bytes(q.get("size")),
             })
 
         seen = set()
@@ -1568,6 +1595,26 @@ class Database:
         if not clean:
             return None
 
+        # Parts recovered from a lone entry carry no size; ask Telegram for the
+        # real one so the total is not a fake "0B".
+        if any(not p["size_bytes"] for p in clean):
+            try:
+                from Backend.fastapi.routes.api_routes import _scan_client
+
+                client = _scan_client()
+                if client is not None:
+                    for p in clean:
+                        if p["size_bytes"]:
+                            continue
+                        msg = await client.get_messages(
+                            int(f"-100{p['chat_id']}"), int(p["msg_id"])
+                        )
+                        media = msg.video or msg.document if msg else None
+                        if media and media.file_size:
+                            p["size_bytes"] = int(media.file_size)
+            except Exception as e:
+                LOGGER.warning(f"[merge] could not fetch part sizes: {e}")
+
         # Prefer the cleanest label: no "Parte 1/2", no trailing part number.
         def _name_score(q: dict) -> tuple:
             name = (q.get("name") or "").strip()
@@ -1579,12 +1626,17 @@ class Database:
             (str(q.get("quality") or "").strip() for q in group if q.get("quality")),
             str(best.get("quality") or "").strip(),
         )
+        # The stored name must not carry the caption noise ("Parte 1/2",
+        # "Calidad: 1080p Peso: 3.73 GB").
+        merged_name = self._clean_entry_name(best.get("name") or "")
+        if not merged_name:
+            merged_name = (best.get("name") or "").strip()
         group_key = f"{clean[0]['chat_id']}:{quality}:{self._merge_base(best.get('name') or '')}"
         part_id, total_size = await self._build_part_id_and_size(clean, None)
         return {
             "quality": quality,
             "id": part_id,
-            "name": best.get("name") or "",
+            "name": merged_name,
             "size": total_size,
             "group_key": group_key,
             "parts": clean,
@@ -1637,6 +1689,34 @@ class Database:
                     for q in group[1:]:
                         result = [x for x in result if x is not q]
                     changed += len(group) - 1
+
+                # Already-fused entries saved with fake "0B" sizes are rebuilt
+                # so the real part sizes (fetched from Telegram) replace them.
+                for pos, q in enumerate(result):
+                    entry_parts = q.get("parts") or []
+                    if not entry_parts:
+                        continue
+                    size_ok = (q.get("size") or "").strip() not in ("", "0B", "0 B")
+                    if size_ok and all(p.get("size_bytes") for p in entry_parts):
+                        continue
+                    info = await self._merge_quality_group([q])
+                    if info:
+                        result[pos] = info
+                        changed += 1
+
+                # Solo entries still carrying caption noise get a clean name.
+                for q in result:
+                    name = (q.get("name") or "").strip()
+                    if not name:
+                        continue
+                    cleaned = self._clean_entry_name(name)
+                    if not cleaned or cleaned == name:
+                        continue
+                    ext_m = self._MEDIA_EXT_RE.search(name)
+                    if ext_m and not self._MEDIA_EXT_RE.search(cleaned):
+                        cleaned = f"{cleaned}{ext_m.group(0).lower()}"
+                    q["name"] = cleaned
+                    changed += 1
                 return result, changed
 
             async for doc in storage["movie"].find({}, {"telegram": 1}):
