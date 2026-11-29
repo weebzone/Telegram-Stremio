@@ -72,6 +72,7 @@ from Backend.fastapi.routes.api_routes import (
     get_system_stats_api,
     get_tools_channels_api,
     bot_admin_scan_api,
+    bot_admin_scan_status_api,
     bot_admin_apply_api,
     bot_admin_apply_status_api,
     clear_manual_session_api,
@@ -221,7 +222,7 @@ async def _startup():
             state = await db.dbs["tracking"]["state"].find_one({"_id": "split_merge_fix_v2"})
             if state and state.get("done"):
                 return
-            count = await db.merge_split_duplicates()
+            count = await db.merge_split_duplicates(fetch_sizes=False)
             await db.dbs["tracking"]["state"].update_one(
                 {"_id": "split_merge_fix_v2"},
                 {"$set": {"done": True, "merged": count}},
@@ -899,6 +900,10 @@ async def tools_channels(_: bool = Depends(require_auth)):
 @app.get("/api/admin/tools/bot-admin/scan")
 async def tools_bot_admin_scan(_: bool = Depends(require_auth)):
     return await bot_admin_scan_api()
+
+@app.get("/api/admin/tools/bot-admin/scan/status")
+async def tools_bot_admin_scan_status(_: bool = Depends(require_auth)):
+    return await bot_admin_scan_status_api()
 
 @app.post("/api/admin/tools/bot-admin/apply")
 async def tools_bot_admin_apply(payload: dict, _: bool = Depends(require_auth)):

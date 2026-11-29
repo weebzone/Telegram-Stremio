@@ -1277,6 +1277,8 @@ const BA_SESSION = {
     unknown:           '<span class="ba-cell ba-muted"><i class="fa-solid fa-question"></i> Unknown</span>',
 };
 
+let baPollTimer = null;
+
 async function loadBotAdmin() {
     const body = document.getElementById('ba-body');
     if (!body) return;
@@ -1288,21 +1290,44 @@ async function loadBotAdmin() {
     try {
         const res = await fetch('/api/admin/tools/bot-admin/scan');
         const data = await res.json();
-        loading.style.display = 'none';
-        if (data.status !== 'success') {
+        if (data.status === 'error') {
+            loading.style.display = 'none';
             errEl.style.display = ''; errEl.textContent = data.message || 'Scan failed.';
             pill.className = 'status-pill status-error'; pill.textContent = 'Error';
             return;
         }
-        baData = data.data;
-        renderBotAdmin();
-        body.style.display = '';
-        pill.className = 'status-pill status-idle'; pill.textContent = 'Ready';
+        if (baPollTimer) clearInterval(baPollTimer);
+        baPollTimer = setInterval(pollBotAdminScan, 2000);
     } catch (e) {
         loading.style.display = 'none';
         errEl.style.display = ''; errEl.textContent = 'Network error while scanning.';
         pill.className = 'status-pill status-error'; pill.textContent = 'Error';
     }
+}
+
+async function pollBotAdminScan() {
+    const body = document.getElementById('ba-body');
+    const loading = document.getElementById('ba-loading');
+    const errEl = document.getElementById('ba-error');
+    const pill = document.getElementById('ba-status-pill');
+    let data;
+    try {
+        const res = await fetch('/api/admin/tools/bot-admin/scan/status');
+        data = await res.json();
+    } catch (e) { return; }
+    if (data.status === 'running' || data.status === 'idle' || data.status === 'started') return;
+    if (baPollTimer) { clearInterval(baPollTimer); baPollTimer = null; }
+    loading.style.display = 'none';
+    const payload = data.data;
+    if (data.status === 'error' || !payload || payload.status !== 'success') {
+        errEl.style.display = ''; errEl.textContent = (payload && payload.message) || data.message || 'Scan failed.';
+        pill.className = 'status-pill status-error'; pill.textContent = 'Error';
+        return;
+    }
+    baData = payload.data;
+    renderBotAdmin();
+    body.style.display = '';
+    pill.className = 'status-pill status-idle'; pill.textContent = 'Ready';
 }
 
 function renderBotAdmin() {

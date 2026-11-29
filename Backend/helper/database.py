@@ -1559,7 +1559,7 @@ class Database:
         value = re.sub(r"\s{2,}", " ", value).strip(" -–—.")
         return value
 
-    async def _merge_quality_group(self, group: List[dict]) -> Optional[dict]:
+    async def _merge_quality_group(self, group: List[dict], fetch_sizes: bool = True) -> Optional[dict]:
         """Fuse same-title entries into one split-quality entry with all parts."""
         parts: List[dict] = []
         for q in group:
@@ -1597,7 +1597,7 @@ class Database:
 
         # Parts recovered from a lone entry carry no size; ask Telegram for the
         # real one so the total is not a fake "0B".
-        if any(not p["size_bytes"] for p in clean):
+        if fetch_sizes and any(not p["size_bytes"] for p in clean):
             try:
                 from Backend.fastapi.routes.api_routes import _scan_client
 
@@ -1643,7 +1643,7 @@ class Database:
             "caption": best.get("caption"),
         }
 
-    async def merge_split_duplicates(self) -> int:
+    async def merge_split_duplicates(self, fetch_sizes: bool = True) -> int:
         merged_total = 0
         for index in range(1, self.current_db_index + 1):
             storage = self.dbs.get(f"storage_{index}")
@@ -1677,7 +1677,7 @@ class Database:
                 for key, group in groups.items():
                     if len(group) < 2:
                         continue
-                    info = await self._merge_quality_group(group)
+                    info = await self._merge_quality_group(group, fetch_sizes)
                     if not info:
                         continue
                     # Replace the first entry of the group, drop the rest.
@@ -1699,7 +1699,7 @@ class Database:
                     size_ok = (q.get("size") or "").strip() not in ("", "0B", "0 B")
                     if size_ok and all(p.get("size_bytes") for p in entry_parts):
                         continue
-                    info = await self._merge_quality_group([q])
+                    info = await self._merge_quality_group([q], fetch_sizes)
                     if info:
                         result[pos] = info
                         changed += 1

@@ -2743,7 +2743,12 @@ async def _session_rights(chat_id) -> dict:
     return {"manageable": False, "status": "not_admin", "reason": "Your session account is not an admin here."}
 
 
-async def bot_admin_scan_api() -> dict:
+_bot_admin_scan_state: dict = {
+    "running": False, "done": False, "result": None, "error": None,
+}
+
+
+async def _bot_admin_scan_payload() -> dict:
     if botmod.Userbot is None:
         return {"status": "error", "reason": "no_session",
                 "message": "Connect your Telegram session from the Settings page to manage channel admins."}
@@ -2796,6 +2801,39 @@ async def bot_admin_scan_api() -> dict:
         out.append(entry)
 
     return {"status": "success", "data": {"bots": bots, "channels": out}}
+
+
+async def _run_bot_admin_scan() -> None:
+    st = _bot_admin_scan_state
+    try:
+        st["result"] = await _bot_admin_scan_payload()
+        st["error"] = None
+    except Exception as e:
+        LOGGER.warning(f"[BotAdmin] scan failed: {e}")
+        st["result"] = None
+        st["error"] = str(e)
+    finally:
+        st["running"] = False
+        st["done"] = True
+
+
+async def bot_admin_scan_api() -> dict:
+    if _bot_admin_scan_state["running"]:
+        return {"status": "started", "message": "Scan already running."}
+    _bot_admin_scan_state.update({"running": True, "done": False, "result": None, "error": None})
+    asyncio.create_task(_run_bot_admin_scan())
+    return {"status": "started"}
+
+
+async def bot_admin_scan_status_api() -> dict:
+    st = _bot_admin_scan_state
+    if st["running"]:
+        return {"status": "running"}
+    if st["error"] is not None:
+        return {"status": "error", "message": f"Scan failed: {st['error']}"}
+    if st["done"] and isinstance(st["result"], dict):
+        return {"status": "done", "data": st["result"]}
+    return {"status": "idle"}
 
 
 async def _promote_one(chat_id, bot: dict, privileges: ChatPrivileges, _retry: bool = True) -> dict:
