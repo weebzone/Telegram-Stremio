@@ -129,10 +129,14 @@ async def metadata(
         LOGGER.info(f"Skipping {filename}: split video file not meant to be combined in Stremio")
         return _fail("multipart")
 
-    # Split-part identity must come from the Telegram file name: captions differ
-    # between parts (missing quality, repeated/missing part number, empty).
+    # Upstream detects the split from the caption first; the Telegram file name
+    # is only a fallback (uploaders rename it, Telegram truncates it, and some
+    # clients drop the extension entirely). Requiring the file name to carry the
+    # part number is what split the same file into independent entries.
     identity_name = (file_name or "").strip() or filename
-    part = resolve_part_identity(file_name or "", filename or "") if file_name else parse_split_info(filename)
+    part = parse_split_info(filename) if filename else None
+    if part is None and file_name:
+        part = resolve_part_identity(file_name, filename or "")
     part_number = part[1] if part else None
     split_base = part[0] if part else None
     parse_target = strip_part_suffix(identity_name) if part else filename
