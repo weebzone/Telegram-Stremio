@@ -1575,7 +1575,10 @@ class Database:
             return (has_label, len(name))
 
         best = min(group, key=_name_score)
-        quality = str(group[0].get("quality") or best.get("quality") or "")
+        quality = next(
+            (str(q.get("quality") or "").strip() for q in group if q.get("quality")),
+            str(best.get("quality") or "").strip(),
+        )
         group_key = f"{clean[0]['chat_id']}:{quality}:{self._merge_base(best.get('name') or '')}"
         part_id, total_size = await self._build_part_id_and_size(clean, None)
         return {
@@ -1614,8 +1617,9 @@ class Database:
                     base = self._merge_base(q.get("name") or "")
                     if not base:
                         continue
-                    key = (str(q.get("quality") or "").lower(), base)
-                    groups.setdefault(key, []).append(q)
+                    # Same physical file: parts may report different (or missing)
+                    # quality labels, so the base alone decides the group.
+                    groups.setdefault(base, []).append(q)
                 changed = 0
                 result = list(qualities)
                 for key, group in groups.items():

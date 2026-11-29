@@ -317,6 +317,21 @@
         <p class="hint mt-3" id="scan-error" style="color:var(--danger);display:none"></p>
     </div>
 
+    <!-- ══ Fuse split parts ═════════════════════════════════════════════ -->
+    <div class="tool-card">
+        <div class="flex items-center justify-between flex-wrap gap-2">
+            <h2 style="margin-bottom:0"><i class="fa-solid fa-object-group"></i> Fuse split parts</h2>
+        </div>
+        <p class="hint mt-3 mb-4">
+            Fuses file entries that are parts of the same upload (<b>Parte 1/2</b>, <b>.mkv.001</b>, <b>part1.mkv</b>)
+            but were indexed as separate files. Nothing is deleted from Telegram.
+        </p>
+        <div class="flex flex-wrap gap-2">
+            <button id="fuse-btn" class="btn-primary" onclick="fuseSplitParts()"><i class="fa-solid fa-compress"></i> Run now</button>
+        </div>
+        <p id="fuse-status" class="text-sm mt-3"></p>
+    </div>
+
     <!-- ══ Bot Admin Manager ════════════════════════════════════════════ -->
     <div class="tool-card">
         <div class="flex items-center justify-between flex-wrap gap-2">
@@ -806,6 +821,21 @@ async function abortScan() {
     } catch (e) {
         showToast('Network error.', 'error', 'Error');
     }
+}
+
+async function fuseSplitParts() {
+    const btn = document.getElementById('fuse-btn');
+    const out = document.getElementById('fuse-status');
+    btn.disabled = true;
+    out.textContent = 'Scanning the library…';
+    try {
+        const res = await fetch('/api/admin/tools/merge-split-parts', { method: 'POST' });
+        const data = await res.json();
+        out.textContent = data.message || 'Done.';
+    } catch (e) {
+        out.textContent = 'Failed: ' + e;
+    }
+    btn.disabled = false;
 }
 
 function startScanPolling() {

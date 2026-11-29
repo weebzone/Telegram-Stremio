@@ -218,12 +218,12 @@ async def _startup():
     #----- One-off: fuse split parts that were indexed as independent files
     async def _merge_split_duplicates():
         try:
-            state = await db.dbs["tracking"]["state"].find_one({"_id": "split_merge_fix"})
+            state = await db.dbs["tracking"]["state"].find_one({"_id": "split_merge_fix_v2"})
             if state and state.get("done"):
                 return
             count = await db.merge_split_duplicates()
             await db.dbs["tracking"]["state"].update_one(
-                {"_id": "split_merge_fix"},
+                {"_id": "split_merge_fix_v2"},
                 {"$set": {"done": True, "merged": count}},
                 upsert=True,
             )
@@ -939,6 +939,21 @@ async def tools_scan_abort(_: bool = Depends(require_auth)):
 @app.get("/api/admin/tools/scan/status")
 async def tools_scan_status(_: bool = Depends(require_auth)):
     return await scan_status_api()
+
+_merge_split_state = {"running": False}
+
+@app.post("/api/admin/tools/merge-split-parts")
+async def tools_merge_split_parts(_: bool = Depends(require_auth)):
+    if _merge_split_state["running"]:
+        return {"ok": False, "message": "Already running."}
+    _merge_split_state["running"] = True
+    try:
+        count = await db.merge_split_duplicates()
+        return {"ok": True, "merged": count, "message": f"Fused {count} split-part entries."}
+    except Exception as e:
+        return {"ok": False, "message": f"Failed: {e}"}
+    finally:
+        _merge_split_state["running"] = False
 
 @app.post("/api/admin/tools/dbcheck/start")
 async def tools_dbcheck_start(_: bool = Depends(require_auth)):
