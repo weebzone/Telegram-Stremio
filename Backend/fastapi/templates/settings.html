@@ -1243,9 +1243,16 @@ document.addEventListener('DOMContentLoaded', sessLoadStatus);
             Stream video from a Cloudflare streaming Worker instead of this server. Catalogs, tokens and
             limits stay here; the Worker reports each token's usage back. Enter the URL and secret you were given.
         </p>
-        <a href="https://proxy.weebzonex.workers.dev" target="_blank" rel="noopener" class="add-btn" style="display:inline-flex;align-items:center;gap:.5rem;margin-bottom:1rem;text-decoration:none">
-            <i class="fa-solid fa-bolt"></i> Get Cloudflare streaming
-        </a>
+        <div style="display:flex;align-items:center;gap:.75rem;margin-bottom:.5rem;flex-wrap:wrap">
+            <button type="button" id="cf-test-btn" class="add-btn" style="display:inline-flex;align-items:center;gap:.5rem;cursor:pointer" onclick="testCfWorker()">
+                <i class="fa-solid fa-satellite-dish"></i> Test connection
+            </button>
+            <a href="https://proxy.weebzonex.workers.dev" target="_blank" rel="noopener" style="font-size:.78rem;color:var(--primary)">Get Cloudflare streaming</a>
+            <span id="cf-test-result" style="font-size:.8rem"></span>
+        </div>
+        <p style="font-size:0.75rem;color:var(--text-sec);margin:-0.25rem 0 1rem">
+            Sends a signed sync to the Worker with the URL and secret above — it validates reachability and the shared secret without saving anything.
+        </p>
         <p style="font-size:0.75rem;color:var(--text-sec);margin:-0.5rem 0 1rem">
             Recommended on free hosts (Koyeb, Render, orkestr): video then streams fast from Cloudflare instead of a slow, sleeping free server.
             After buying, you get the Worker URL and secret on Telegram.
@@ -2469,6 +2476,31 @@ window.addEventListener('DOMContentLoaded', () => {
 
       if (document.body.classList.contains('is-owner')) {
         window.addEventListener('DOMContentLoaded', loadAdmins);
+      }
+
+      async function testCfWorker() {
+        const btn = document.getElementById('cf-test-btn');
+        const out = document.getElementById('cf-test-result');
+        btn.disabled = true;
+        out.textContent = 'Testing…';
+        out.style.color = 'var(--text-sec)';
+        try {
+          const res = await fetch('/api/admin/settings/cf-test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: document.getElementById('cf_stream_url').value.trim(),
+              secret: document.getElementById('cf_stream_secret').value.trim()
+            })
+          });
+          const data = await res.json();
+          out.textContent = data.message || (data.ok ? 'OK' : 'Failed');
+          out.style.color = data.ok ? 'var(--ok, #34d399)' : 'var(--danger, #f87171)';
+        } catch (e) {
+          out.textContent = 'Request failed: ' + e;
+          out.style.color = 'var(--danger, #f87171)';
+        }
+        btn.disabled = false;
       }
     </script>
 

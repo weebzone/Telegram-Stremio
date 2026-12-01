@@ -960,6 +960,11 @@ async def tools_merge_split_parts(_: bool = Depends(require_auth)):
     finally:
         _merge_split_state["running"] = False
 
+@app.post("/api/admin/settings/cf-test")
+async def admin_settings_cf_test(payload: dict, _: bool = Depends(require_auth)):
+    from Backend.helper.cf_stream import test_worker
+    return await test_worker(payload.get("url"), payload.get("secret"))
+
 @app.post("/api/admin/tools/dbcheck/start")
 async def tools_dbcheck_start(_: bool = Depends(require_auth)):
     return await start_dbcheck_api()
