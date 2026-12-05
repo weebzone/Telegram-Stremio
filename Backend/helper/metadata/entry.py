@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import re
 import traceback
 from typing import Optional
 
@@ -35,7 +36,12 @@ from Backend.helper.metadata.resolvers import (
     resolve_series,
 )
 from Backend.helper.settings_manager import SettingsManager
-from Backend.helper.split_files import parse_combined_episodes, parse_split_info, strip_part_suffix
+from Backend.helper.split_files import (
+    parse_combined_episodes,
+    parse_split_info,
+    resolve_part_identity,
+    strip_part_suffix,
+)
 from Backend.logger import LOGGER
 
 
@@ -48,16 +54,57 @@ def _is_anime_channel(channel) -> bool:
 
 
 def _resolve_default_id(override_id, filename) -> str | None:
-    for source in (override_id, getattr(Backend, "USE_DEFAULT_ID", None), filename):
+    for source in (override_id, filename, getattr(Backend, "USE_DEFAULT_ID", None)):
         if not source:
             continue
         try:
-            found = extract_default_id(source) or (override_id if source is override_id else None)
+            found = extract_default_id(source)
         except Exception:
             found = None
         if found:
             return found
     return None
+
+
+_ID_TOKEN_RE = re.compile(
+    r"(?i)\b(?:tt\d{7,10}|tv\d{1,10}|mv\d{1,10}|tmdb[_ ]?id\s*[:=]\s*\d{1,10})\b"
+)
+_QUALITY_TOKEN_RE = re.compile(r"(?i)\b(?:2160p|1440p|1080p|720p|576p|480p|360p|4k|uhd)\b")
+_VIDEO_EXT_RE = re.compile(r"(?i)\.(?:mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mpg|mpeg)\b")
+_EXT_WORD_RE = re.compile(r"(?i)\b(?:mkv|mp4|avi|m4v|mov|wmv|webm|flv|m2ts|mpg|mpeg|ts)\b")
+_NOISE_WORD_RE = re.compile(r"(?i)\b(?:imdb|tmdb)\b")
+_SXXEXX_RE = re.compile(r"(?i)\bS\d{1,3}\s*E\d{1,4}\b")
+_TRAILING_EXT_RE = re.compile(r"(?i)\s+(?:mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mpg|mpeg)\s*$")
+_LEADING_NOISE = {
+    "spanish", "latino", "latina", "castellano", "english", "ingles", "inglés",
+    "dual", "multi", "subtitulado", "esub", "sub", "vip", "hdlatino", "imdb", "tmdb",
+}
+
+
+def _sanitize_search_title(title: str) -> str:
+    """Remove ids, quality, episode and language noise from the search title.
+
+    Captions like "1080p.Spanish,tv297768.Camino.a.Arcadia.S01E02.mp4" must search
+    for "Camino a Arcadia", not for the whole raw string.
+    """
+    value = (title or "").replace("_", " ")
+    # Dotted file names without spaces: treat dots as separators.
+    if " " not in value and "." in value:
+        value = value.replace(".", " ")
+
+    value = _VIDEO_EXT_RE.sub(" ", value)
+    value = _EXT_WORD_RE.sub(" ", value)
+    value = _SXXEXX_RE.sub(" ", value)
+    value = _ID_TOKEN_RE.sub(" ", value)
+    value = _QUALITY_TOKEN_RE.sub(" ", value)
+    value = _NOISE_WORD_RE.sub(" ", value)
+    value = re.sub(r"\s+", " ", value).strip(" .,-_[]()")
+    value = _TRAILING_EXT_RE.sub("", value)
+
+    words = [w for w in value.split() if any(ch.isalnum() for ch in w)]
+    while words and words[0].lower().strip(",.;:-") in _LEADING_NOISE:
+        words.pop(0)
+    return " ".join(words).strip(" .,-_[]()")
 
 
 async def metadata(
@@ -66,14 +113,32 @@ async def metadata(
     msg_id,
     override_id: str = None,
     season_hint: int = None,
+    quality_override: str = None,
+    diag: dict = None,
+    file_name: str = None,
+    media_type: str = None,
+    season_override: int = None,
+    episode_override: int = None,
 ) -> dict | None:
-    if is_multipart_video(filename):
-        LOGGER.info(f"Skipping {filename}: split video file not meant to be combined in Stremio")
+    def _fail(reason: str):
+        if diag is not None:
+            diag["reason"] = reason
         return None
 
-    split_info = parse_split_info(filename)
-    part_number = split_info[1] if split_info else None
-    parse_target = strip_part_suffix(filename) if split_info else filename
+    if is_multipart_video(filename):
+        LOGGER.info(f"Skipping {filename}: split video file not meant to be combined in Stremio")
+        return _fail("multipart")
+
+    # Split detection, same order as the working fork: cleaned caption first,
+    # then the Telegram file name, then the mixed identity fallback.
+    raw_name_clean = re.sub(r"[\.\s]+$", "", (filename or "").strip())
+    identity_name = (file_name or "").strip() or filename
+    part = parse_split_info(raw_name_clean)
+    if part is None and file_name:
+        part = parse_split_info(file_name) or resolve_part_identity(file_name, filename or "")
+    part_number = part[1] if part else None
+    split_base = part[0] if part else None
+    parse_target = strip_part_suffix(identity_name) if part else filename
 
     try:
         parsed = parse_media_name(parse_target)
@@ -86,13 +151,47 @@ async def metadata(
     excess = parsed.get("excess")
     if not combined and excess and any("combined" in item.lower() for item in excess):
         LOGGER.info(f"Skipping {filename}: contains 'combined'")
-        return None
+        return _fail("combined")
 
     title = parsed.get("title")
     season = parsed.get("season")
     episode = parsed.get("episode")
     year = parsed.get("year")
-    quality = parsed.get("quality")
+    # A manually supplied quality wins over a missing one; an explicit one in
+    # the filename still takes precedence so rescans stay deterministic.
+    quality = parsed.get("quality") or quality_override
+
+    # The file name is stable for split parts; the caption often carries the
+    # quality. Parse BOTH and fill whatever the primary parse missed.
+    extra_sources: list[str] = []
+    if filename:
+        caption_target = strip_part_suffix(filename.strip()) if part else filename.strip()
+        if caption_target and caption_target != parse_target:
+            extra_sources.append(caption_target)
+    if file_name:
+        name_target = strip_part_suffix(file_name.strip())
+        if name_target and name_target != parse_target and name_target not in extra_sources:
+            extra_sources.append(name_target)
+
+    alt_title = None
+    for extra in extra_sources:
+        try:
+            fallback = parse_media_name(extra)
+        except Exception:
+            continue
+        if not quality:
+            quality = fallback.get("quality")
+        if season is None:
+            season = fallback.get("season")
+        if episode is None:
+            episode = fallback.get("episode")
+        if year is None:
+            year = fallback.get("year")
+        fb_title = _sanitize_search_title(fallback.get("title") or "")
+        if not title:
+            title = fallback.get("title")
+        elif fb_title and fb_title.lower() != str(title).lower() and not alt_title:
+            alt_title = fb_title
 
     if season_hint is not None and episode and not season and not isinstance(episode, list):
         season = season_hint
@@ -108,10 +207,16 @@ async def metadata(
         season, episode = combined["season"], combined["start"] or 1
     elif isinstance(season, list) or isinstance(episode, list):
         LOGGER.warning(f"Invalid season/episode format for {filename}: {parsed}")
-        return None
+        return _fail("invalid_episode")
     elif season and not episode:
         combined = {"season": season, "start": None, "end": None}
         episode = 1
+        # A season without an episode number would silently land on E01 and
+        # collide with other files. Make it visible in the log.
+        LOGGER.warning(
+            f"No episode parsed from '{filename}' (season={season}); defaulting to episode 1 "
+            f"— another file for the same season would collide on S{int(season):02d}E01"
+        )
 
     # Absolute / orphan episode (e.g. "One Piece 1223 720.mkv",
     # "Naruto Shippuden - 016 480p ...", "[Judas] One Piece - 1172.mkv")
@@ -142,12 +247,26 @@ async def metadata(
             absolute = True
             parsed["episode"] = abs_ep
 
+    # An explicit id (tt…, tv…, mv…, tmdbid=…) is enough to resolve a title even
+    # when the caption has no readable name ("1080p.S3E4.mkv.IMDB").
+    default_id = _resolve_default_id(override_id, f"{filename}\n{file_name or ''}")
+
+    # What the uploader typed in the Map dialog wins over any parsed guess.
+    if season_override is not None:
+        season = int(season_override)
+        absolute = False
+    if episode_override is not None:
+        episode = int(episode_override)
+        absolute = False
+
     if not quality:
         LOGGER.warning(f"Skipping {filename}: No resolution (parsed={parsed})")
-        return None
-    if not title:
+        return _fail("no_quality")
+    if not title and not default_id:
         LOGGER.info(f"No title parsed from: {filename} (parsed={parsed})")
-        return None
+        return _fail("no_title")
+
+    title = title or ""
 
     # Strip absolute episode / release-group noise from the search title so
     # "One Piece - 1172" does not match "One Piece Egghead Arc Recap".
@@ -156,14 +275,31 @@ async def metadata(
     else:
         title = clean_anime_search_title(title, None)
 
-    default_id = _resolve_default_id(override_id, filename)
+    # Drop ids / quality / language noise the caption may carry.
+    title = _sanitize_search_title(title)
+
+    # Captions sometimes carry the episode name instead of the show name
+    # ("Leech Started - S03E02") while the file name has the real title.
+    title_candidates: list[str] = []
+    for candidate in (title, alt_title):
+        value = (candidate or "").strip()
+        if value and value.lower() not in {c.lower() for c in title_candidates}:
+            title_candidates.append(value)
+    if not title_candidates:
+        title_candidates = [""]
 
     try:
         encoded_string = await encode_string({"chat_id": channel, "msg_id": msg_id})
     except Exception:
         encoded_string = None
 
-    group_key = f"{channel}:{quality}:{split_info[0]}" if split_info else None
+    # Same grouping key as upstream: channel + quality + split base.
+    group_key = f"{channel}:{quality}:{split_base}" if split_base else None
+    if group_key:
+        LOGGER.info(
+            f"[Split] key='{group_key}' part={part_number} quality='{quality}' "
+            f"file='{file_name or filename}'"
+        )
     # Single (non-split) .zip archives
     if group_key is None and filename and filename.lower().rstrip().endswith(".zip"):
         from Backend.helper.split_files import _normalize
@@ -175,46 +311,69 @@ async def metadata(
     anime_channel = _is_anime_channel(channel)
 
     try:
-        # TV path: classic SxxExx, or absolute/orphan episode on anime channels
+        # TV path: classic SxxExx, an explicit type picked in the UI, or an
+        # absolute/orphan episode on anime channels.
         is_tv = bool(season and episode) or (absolute and episode and anime_channel)
+        if media_type:
+            is_tv = str(media_type).lower() in ("tv", "series")
         if is_tv:
-            if absolute:
-                LOGGER.info(f"Fetching TV metadata (absolute): {title} E{int(episode)} (year={year})")
-            else:
-                LOGGER.info(f"Fetching TV metadata: {title} S{int(season):02d}E{int(episode):02d} (year={year})")
-            result = None
+            # A forced TV mapping may not carry S/E in the name; default to S01E01
+            # instead of falling into the movie path.
+            if season is None:
+                season = 1
+            if episode is None:
+                episode = 1
+
+        async def _resolve_with(search_title: str):
+            if is_tv:
+                if absolute:
+                    LOGGER.info(f"Fetching TV metadata (absolute): {search_title} E{int(episode)} (year={year})")
+                else:
+                    LOGGER.info(f"Fetching TV metadata: {search_title} S{int(season):02d}E{int(episode):02d} (year={year})")
+                found = None
+                if not default_id and anime_channel:
+                    found = await resolve_anime_tv(
+                        search_title, season, int(episode), encoded_string,
+                        year=year, quality=quality, absolute=absolute,
+                    )
+                if found is None and not absolute:
+                    found = await resolve_series(
+                        search_title, int(season), int(episode), encoded_string,
+                        year=year, quality=quality, default_id=default_id,
+                    )
+                # Absolute on non-anime channel: still try series with season 1
+                if found is None and absolute:
+                    found = await resolve_series(
+                        search_title, 1, int(episode), encoded_string,
+                        year=year, quality=quality, default_id=default_id,
+                    )
+                    if found:
+                        found["absolute_episode"] = int(episode)
+                        found["episode_number"] = int(episode)
+                if found is not None and combined:
+                    apply_combined_override(found, combined)
+                return found
+
+            LOGGER.info(f"Fetching Movie metadata: {search_title} (year={year})")
+            found = None
             if not default_id and anime_channel:
-                result = await resolve_anime_tv(
-                    title, season, int(episode), encoded_string,
-                    year=year, quality=quality, absolute=absolute,
+                found = await resolve_anime_movie(
+                    search_title, encoded_string, year=year, quality=quality
                 )
-            if result is None and not absolute:
-                result = await resolve_series(
-                    title, int(season), int(episode), encoded_string,
-                    year=year, quality=quality, default_id=default_id,
+            if found is None:
+                found = await resolve_movie(
+                    search_title, encoded_string, year=year, quality=quality, default_id=default_id
                 )
-            # Absolute on non-anime channel: still try series with season 1
-            if result is None and absolute:
-                result = await resolve_series(
-                    title, 1, int(episode), encoded_string,
-                    year=year, quality=quality, default_id=default_id,
-                )
-                if result:
-                    result["absolute_episode"] = int(episode)
-                    result["episode_number"] = int(episode)
-            if result is not None and combined:
-                apply_combined_override(result, combined)
-        else:
-            LOGGER.info(f"Fetching Movie metadata: {title} (year={year})")
-            result = None
-            if not default_id and anime_channel:
-                result = await resolve_anime_movie(
-                    title, encoded_string, year=year, quality=quality
-                )
-            if result is None:
-                result = await resolve_movie(
-                    title, encoded_string, year=year, quality=quality, default_id=default_id
-                )
+            return found
+
+        result = None
+        for candidate in title_candidates:
+            result = await _resolve_with(candidate)
+            if result is not None:
+                if candidate != title:
+                    LOGGER.info(f"Matched using the alternate title '{candidate}'")
+                break
+
         if result is not None:
             if anime_channel:
                 result["is_anime"] = True
@@ -222,10 +381,12 @@ async def metadata(
             result["part_number"] = part_number
         if result:
             ensure_media_ids(result, seed=str(result.get("title") or ""))
+        elif diag is not None:
+            diag["reason"] = "not_found"
         return result
     except Exception as e:
         LOGGER.error(f"Error while fetching metadata for {filename}: {e}\n{traceback.format_exc()}")
-        return None
+        return _fail("error")
 
 
 # ── /set candidate search ─────────────────────────────────────────────────────
@@ -303,22 +464,6 @@ async def _search_candidates(query: str, media_type: str, year: int | None = Non
     seen: set[tuple[str, str]] = set()
 
     try:
-        imdb_hits = await cinemeta.search_title_multi(query=query, type=imdb_type, limit=limit)
-        for hit in imdb_hits:
-            hid = hit.get("id")
-            if not hid or ("imdb", hid) in seen:
-                continue
-            seen.add(("imdb", hid))
-            images = format_imdb_images(hid)
-            results.append(_candidate_entry(
-                "imdb", hit.get("title", ""), hit.get("year", ""),
-                hid, None, hit.get("poster") or images["poster"], images["backdrop"],
-                "IMDb / Cinemeta", media_type,
-            ))
-    except Exception as e:
-        LOGGER.warning(f"IMDb {media_type} candidate search failed for '{query}': {e}")
-
-    try:
         tmdb_results = await tmdb.raw_search(query, media_type, year if media_type == "movie" else None)
         for item in (tmdb_results or [])[:limit]:
             tid = getattr(item, "id", None)
@@ -335,6 +480,22 @@ async def _search_candidates(query: str, media_type: str, year: int | None = Non
             ))
     except Exception as e:
         LOGGER.warning(f"TMDb {media_type} candidate search failed for '{query}': {e}")
+
+    try:
+        imdb_hits = await cinemeta.search_title_multi(query=query, type=imdb_type, limit=limit)
+        for hit in imdb_hits:
+            hid = hit.get("id")
+            if not hid or ("imdb", hid) in seen:
+                continue
+            seen.add(("imdb", hid))
+            images = format_imdb_images(hid)
+            results.append(_candidate_entry(
+                "imdb", hit.get("title", ""), hit.get("year", ""),
+                hid, None, hit.get("poster") or images["poster"], images["backdrop"],
+                "IMDb / Cinemeta", media_type,
+            ))
+    except Exception as e:
+        LOGGER.warning(f"IMDb {media_type} candidate search failed for '{query}': {e}")
 
     return results[:limit]
 

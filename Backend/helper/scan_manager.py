@@ -7,7 +7,9 @@ from typing import Any, Dict, List, Optional
 from pyrogram.errors import FloodWait, ChannelPrivate, ChatAdminRequired
 
 from Backend.logger import LOGGER
+from Backend.helper.announcer import announce_new_media
 from Backend.helper.encrypt import encode_string, decode_string
+from Backend.helper.failed_imports import record as record_failed_import
 from Backend.helper.manual_add import stamp_caption_with_id
 from Backend.helper.metadata import caption_with_links, extract_default_id, has_raw_ref, metadata
 from Backend.helper.pyro import apply_video_thumb_to_metadata, clean_filename, finalize_media_name, get_readable_file_size
@@ -250,6 +252,31 @@ class ScanManager:
         self._cancel = True
         return {"ok": True, "message": "Stop requested — the scan will pause after the current batch."}
 
+    async def abort(self) -> Dict[str, Any]:
+        """Stop the scan and drop the pending queue so a different one can start.
+
+        `cancel()` only pauses (resumable); this discards the previous job.
+        """
+        task = self._task
+        self._cancel = True
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        async with self._lock:
+            self._task = None
+            self._cancel = False
+            self.state = self._blank_state()
+            await self._persist()
+
+        LOGGER.info("[ScanManager] Scan aborted and queue cleared by user.")
+        return {"ok": True, "message": "Scan cancelled and queue cleared.", "status": self.get_status()}
+
     async def _run(self, client) -> None:
         try:
             while self.state["pending"] and not self._cancel:
@@ -371,6 +398,8 @@ class ScanManager:
 
             if to_process:
                 s["counters"]["total_found"] += len(to_process)
+                # Move the cursor as messages are processed so the UI shows live progress
+                s["current_id"] = current
                 sem = asyncio.Semaphore(SCAN_PROCESS_CONCURRENCY)
 
                 async def _worker(msg):
@@ -379,6 +408,11 @@ class ScanManager:
                             return
                         await self._process_message(client, msg, chat_id)
                         s["counters"]["processed"] += 1
+                        try:
+                            if int(msg.id) > int(s.get("current_id") or 0):
+                                s["current_id"] = msg.id
+                        except (TypeError, ValueError):
+                            pass
 
                 await asyncio.gather(*(_worker(m) for m in to_process))
 
@@ -477,18 +511,36 @@ class ScanManager:
             LOGGER.warning(f"[ScanManager] Dup-check error msg {msg_id}: {e}")
 
         try:
+            diag: dict = {}
             metadata_info = await metadata(
                 clean_filename(title), channel_int, msg_id,
                 override_id=extract_default_id(caption_with_links(message)),
+                diag=diag,
+                file_name=(file.file_name if file else None),
             )
         except Exception as e:
             LOGGER.warning(f"[ScanManager] Metadata exception for msg {msg_id}: {e}")
+            diag = {"reason": "error"}
             metadata_info = None
 
         if metadata_info is None:
             s["counters"]["skipped_meta"] += 1
             try:
-                await route_to_skip_channel(client, message)
+                copied = await route_to_skip_channel(client, message)
+                await record_failed_import(
+                    chat_id=int(channel_int),
+                    msg_id=int(msg_id),
+                    file_name=(
+                        (message.document.file_name if message.document else "")
+                        or (message.video.file_name if message.video else "")
+                        or (message.caption or "")
+                    ),
+                    caption=message.caption or "",
+                    reason=diag.get("reason") or "metadata_failed",
+                    size_bytes=getattr(message.video or message.document, "file_size", 0) or 0,
+                    size_label="",
+                    skip_msg_id=getattr(copied, "id", None),
+                )
             except Exception as e:
                 LOGGER.warning(f"[ScanManager] Skip-channel route failed for msg {msg_id}: {e}")
             return
@@ -508,6 +560,7 @@ class ScanManager:
                     name=title_clean,
                     raw_size=raw_size,
                     status=insert_status,
+                    caption=message.caption or "",
                 )
             if updated_id:
                 if insert_status.get("duplicate_skipped"):
@@ -516,6 +569,7 @@ class ScanManager:
                     s["counters"]["indexed"] += 1
                     if has_raw_ref(message.caption):
                         await stamp_caption_with_id(message, metadata_info)
+                    announce_new_media(metadata_info)
             else:
                 s["counters"]["skipped_meta"] += 1
         except Exception as e:

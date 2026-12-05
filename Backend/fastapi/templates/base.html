@@ -1,16 +1,20 @@
 {%- macro rgb(h) -%}{{ h[1:3]|int(base=16) }} {{ h[3:5]|int(base=16) }} {{ h[5:7]|int(base=16) }}{%- endmacro -%}
 {%- set path = request.url.path -%}
-{%- set nav = [
-    ('/', 'Home', 'fa-house', '/'),
-    ('/media/manage', 'Media', 'fa-clapperboard', '/media'),
-    ('/catalogs', 'Catalogs', 'fa-layer-group', '/catalogs'),
-    ('/admin/dashboard', 'Admin', 'fa-chart-simple', '/admin/dashboard'),
-    ('/admin/subscriptions', 'Plans', 'fa-credit-card', '/admin/subscriptions'),
-    ('/admin/access', 'Tokens', 'fa-key', '/admin/access'),
-    ('/admin/requests', 'Requests', 'fa-inbox', '/admin/requests'),
-    ('/admin/tools', 'Tools', 'fa-screwdriver-wrench', '/admin/tools'),
-    ('/admin/settings', 'Settings', 'fa-gear', '/admin/settings'),
-] -%}
+{%- set nav = [] -%}
+{%- set perms = permissions if permissions is defined else none -%}
+{%- if perms is none or 'staff' in perms %}{%- set _ = nav.append(('/', 'Home', 'fa-house', '/')) %}{%- endif -%}
+{%- if perms is none or 'media.read' in perms -%}
+{%- set _ = nav.append(('/media/manage', 'Media', 'fa-clapperboard', '/media')) -%}
+{%- set _ = nav.append(('/media/incomplete', 'Incomplete', 'fa-circle-half-stroke', '/media/incomplete')) -%}
+{%- endif -%}
+{%- if perms is none or 'catalog.read' in perms %}{%- set _ = nav.append(('/catalogs', 'Catalogs', 'fa-layer-group', '/catalogs')) %}{%- endif -%}
+{%- if perms is none or 'imports.read' in perms %}{%- set _ = nav.append(('/admin/imports', 'Imports', 'fa-file-import', '/admin/imports')) %}{%- endif -%}
+{%- if perms is none or 'staff' in perms %}{%- set _ = nav.append(('/admin/dashboard', 'Admin', 'fa-chart-simple', '/admin/dashboard')) %}{%- endif -%}
+{%- if perms is none or 'sub.write' in perms %}{%- set _ = nav.append(('/admin/subscriptions', 'Plans', 'fa-credit-card', '/admin/subscriptions')) %}{%- endif -%}
+{%- if perms is none or 'token.write' in perms %}{%- set _ = nav.append(('/admin/access', 'Tokens', 'fa-key', '/admin/access')) %}{%- endif -%}
+{%- if perms is none or 'request.write' in perms %}{%- set _ = nav.append(('/admin/requests', 'Requests', 'fa-inbox', '/admin/requests')) %}{%- endif -%}
+{%- if perms is none or 'tools.read' in perms %}{%- set _ = nav.append(('/admin/tools', 'Tools', 'fa-screwdriver-wrench', '/admin/tools')) %}{%- endif -%}
+{%- if perms is none or 'settings.read' in perms %}{%- set _ = nav.append(('/admin/settings', 'Settings', 'fa-gear', '/admin/settings')) %}{%- endif -%}
 {%- set dock_count = 4 -%}
 {%- macro is_active(prefix) -%}{{ 'true' if (prefix == '/' and path == '/') or (prefix != '/' and path.startswith(prefix)) else '' }}{%- endmacro -%}
 <!DOCTYPE html>
@@ -268,15 +272,18 @@ kbd.k { display: inline-grid; place-items: center; min-width: 1.4rem; height: 1.
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: .25rem;
+    gap: .35rem;
     padding: 1rem 0 .9rem;
     background: var(--bg);
     border-right: 1px solid var(--border);
+    overflow-y: auto;
+    scrollbar-width: none;
 }
+#rail::-webkit-scrollbar { display: none; }
 .rail-logo { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: .9rem; border-radius: 14px; background: var(--primary); color: var(--on-primary); transition: transform .2s var(--spring); }
 .rail-logo:hover { transform: scale(1.06) rotate(-4deg); }
-.rail-nav { display: flex; flex-direction: column; align-items: center; gap: .15rem; overflow-y: auto; scrollbar-width: none; flex: 1; min-height: 0; width: 100%; padding: 0 .5rem; }
-.rail-nav::-webkit-scrollbar { display: none; }
+.rail-nav { display: flex; flex-direction: column; align-items: center; gap: .15rem; flex: 0 0 auto; width: 100%; padding: 0 .5rem; }
+.rail-search { margin-top: auto; }
 .rail-item {
     display: flex;
     flex-direction: column;
@@ -305,8 +312,10 @@ kbd.k { display: inline-grid; place-items: center; min-width: 1.4rem; height: 1.
     align-items: center;
     justify-content: space-between;
     gap: .75rem;
-    height: calc(56px + env(safe-area-inset-top));
-    padding: env(safe-area-inset-top) 16px 0;
+    height: 56px;
+    height: calc(56px + env(safe-area-inset-top, 0px));
+    padding: 0 16px;
+    padding: env(safe-area-inset-top, 0px) 16px 0;
     background: var(--bg);
     border-bottom: 1px solid transparent;
     transition: border-color .2s var(--ease);
@@ -321,7 +330,8 @@ kbd.k { display: inline-grid; place-items: center; min-width: 1.4rem; height: 1.
 #dock {
     position: fixed;
     left: 50%;
-    bottom: calc(12px + env(safe-area-inset-bottom));
+    bottom: 12px;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
     z-index: 40;
     width: min(calc(100% - 32px), 480px);
     transform: translateX(-50%);
@@ -352,7 +362,8 @@ kbd.k { display: inline-grid; place-items: center; min-width: 1.4rem; height: 1.
     max-height: 86dvh;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 10px 16px calc(20px + env(safe-area-inset-bottom));
+    padding: 10px 16px 20px;
+    padding: 10px 16px calc(20px + env(safe-area-inset-bottom, 0px));
     background: var(--card);
     border-top: 1px solid var(--border);
     border-radius: 24px 24px 0 0;
@@ -437,8 +448,28 @@ kbd.k { display: inline-grid; place-items: center; min-width: 1.4rem; height: 1.
 }
 @media (max-width: 767.98px) {
     #rail, #account-pop { display: none; }
-    #toast-container { top: calc(64px + env(safe-area-inset-top)); left: 16px; right: 16px; align-items: stretch; }
+    #toast-container { top: 64px; top: calc(64px + env(safe-area-inset-top, 0px)); left: 16px; right: 16px; align-items: stretch; }
     .toast { width: auto; }
+
+    /* iOS Safari zooms the whole page when focusing a field under 16px, which
+       made the app look oversized and clipped. Keep every field at 16px. */
+    input, select, textarea, .field { font-size: 16px !important; }
+
+    /* Never let a wide element push the layout past the phone width.
+       `clip` avoids turning the body into a scroll container (which breaks
+       position:fixed on iOS). */
+    body { max-width: 100%; overflow-x: clip; }
+    .shell, .shell > main { max-width: 100%; min-width: 0; }
+
+    /* Comfortable touch targets. */
+    .btn-primary, .btn-ghost, .btn-danger, .dock-item, .sheet-link { min-height: 44px; }
+    .icon-btn { min-width: 40px; min-height: 40px; }
+
+    /* Command palette / shortcuts fill the screen instead of floating. */
+    #cmdk, #keys { width: calc(100% - 24px); max-height: 82dvh; margin: 0 auto; }
+
+    /* Long titles and file names wrap instead of stretching the page. */
+    h1, h2, h3, .page-title { overflow-wrap: anywhere; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -539,6 +570,9 @@ if (!navigator.clipboard) Object.defineProperty(navigator, 'clipboard', { value:
 <header id="topbar">
     <a href="/" class="brand"><span class="brand-mark"><i class="fa-solid fa-play"></i></span><span class="truncate">TG Stremio</span></a>
     <button type="button" class="icon-btn" id="theme-cycle" aria-label="Change theme"><i class="fa-solid fa-circle-half-stroke"></i></button>
+    {% if not current_user and (show_login | default(true)) %}
+    <a href="/login" class="btn-primary px-4 py-2 text-sm"><i class="fa-solid fa-right-to-bracket"></i> Login</a>
+    {% endif %}
 </header>
 
 <nav id="dock" aria-label="Primary">
@@ -569,9 +603,12 @@ if (!navigator.clipboard) Object.defineProperty(navigator, 'clipboard', { value:
     <div class="flex items-center justify-between gap-3 pt-3 border-t border-border">
         <div class="min-w-0">
             <p class="text-sm font-medium truncate">{{ current_user }}</p>
-            <p class="text-xs text-text-secondary">Signed in</p>
+            <p class="text-xs text-text-secondary">{{ current_role or 'member' }}</p>
         </div>
-        <a href="/logout" class="btn-danger px-4 py-2 text-sm"><i class="fa-solid fa-arrow-right-from-bracket"></i>Log out</a>
+        <div class="flex items-center gap-2">
+            <button type="button" class="btn px-3 py-2 text-sm" onclick="changeMyPassword()"><i class="fa-solid fa-key"></i> Password</button>
+            <a href="/logout" class="btn-danger px-4 py-2 text-sm"><i class="fa-solid fa-arrow-right-from-bracket"></i>Log out</a>
+        </div>
     </div>
 </div>
 
@@ -638,6 +675,23 @@ function showToast(message, type = 'info', title = '', duration = 2600) {
         toast.style.animation = 'toast-out .18s ease-in forwards';
         setTimeout(() => toast.remove(), 190);
     }, duration);
+}
+
+async function changeMyPassword() {
+    const pw = prompt('New password');
+    if (!pw) return;
+    try {
+        const res = await fetch('/api/admin/me/password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ new_password: pw })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { alert(data.detail || 'Could not update password'); return; }
+        alert('Password updated');
+    } catch (e) {
+        alert('Request failed');
+    }
 }
 
 function applyTheme(key) {
@@ -728,6 +782,25 @@ document.getElementById('theme-cycle')?.addEventListener('click', () => {
         ticking = true;
         requestAnimationFrame(() => { topbar.classList.toggle('scrolled', window.scrollY > 4); ticking = false; });
     }, { passive: true });
+
+    // iOS Safari: a fixed bottom element can sit behind the browser toolbar.
+    // Lift the dock by the toolbar gap only (ignore the keyboard case).
+    const dockEl = document.getElementById('dock');
+    if (dockEl && window.visualViewport) {
+        const placeDock = () => {
+            const vv = window.visualViewport;
+            const gap = Math.round(window.innerHeight - vv.height - vv.offsetTop);
+            if (gap > 0 && gap < 160) {
+                dockEl.style.bottom = `calc(${12 + gap}px + env(safe-area-inset-bottom, 0px))`;
+            } else {
+                dockEl.style.bottom = '';
+            }
+        };
+        window.visualViewport.addEventListener('resize', placeDock);
+        window.visualViewport.addEventListener('scroll', placeDock);
+        window.addEventListener('orientationchange', () => setTimeout(placeDock, 250));
+        placeDock();
+    }
 })();
 
 {% if current_user %}

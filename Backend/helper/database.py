@@ -16,6 +16,11 @@ from Backend.helper.bounded import BoundedDict
 from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.modal import Episode, MovieSchema, QualityDetail, QualityPart, Season, TVShowSchema
 from Backend.helper.settings_manager import SettingsManager
+from Backend.helper.split_files import (
+    _CAPTION_META_TAIL_RE,
+    _CAPTION_PART_PATTERN,
+    strip_part_suffix,
+)
 from Backend.helper.task_manager import delete_message
 from Backend.logger import LOGGER
 
@@ -1338,11 +1343,13 @@ class Database:
     async def insert_media(
         self, metadata_info: dict,
         channel: int, msg_id: int, size: str, name: str, raw_size: int = 0,
-        status: Optional[dict] = None
+        status: Optional[dict] = None, caption: str = ""
     ) -> Optional[ObjectId]:
 
         group_key = metadata_info.get("group_key")
         part_number = metadata_info.get("part_number")
+
+        name = self._display_name(name, metadata_info)
 
         if group_key:
             part = {
@@ -1360,6 +1367,7 @@ class Database:
                 size=part_size,
                 group_key=group_key,
                 parts=[QualityPart(**part)],
+                caption=(caption or "").strip() or None,
             )
         else:
             quality_detail = QualityDetail(
@@ -1367,6 +1375,7 @@ class Database:
                 id=metadata_info['encoded_string'],
                 name=name,
                 size=size,
+                caption=(caption or "").strip() or None,
             )
 
         def _as_int(val):
@@ -1443,6 +1452,296 @@ class Database:
                 )]
             )
             return await self.update_tv_show(tv_show, status)
+
+    @staticmethod
+    def _display_name(name: str, info: dict) -> str:
+        """Never store a file name that is only a quality token ("1080p.mkv").
+
+        When the caption carries nothing but the quality (or nothing at all),
+        fall back to the resolved title so the Files list stays readable.
+        """
+        value = (name or "").strip()
+        ext_match = re.search(r"(?i)\.(mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts)$", value)
+        ext = f".{ext_match.group(1).lower()}" if ext_match else ".mkv"
+        stem = value[: ext_match.start()] if ext_match else value
+        letters = re.sub(r"(?i)\b(?:2160p|1440p|1080p|720p|576p|480p|360p|4k|uhd)\b", "", stem)
+        if any(ch.isalpha() for ch in letters):
+            return value
+
+        title = str(info.get("title") or "").strip()
+        if not title:
+            return value
+        quality = str(info.get("quality") or "").strip()
+        return f"{title} {quality}{ext}".strip()
+
+    async def fix_quality_only_names(self) -> int:
+        """Rename file entries stored as just "1080p.mkv" using the media title.
+
+        One-off maintenance for libraries indexed before the guard in
+        `_display_name` existed.
+        """
+        fixed = 0
+        for i in range(1, self.current_db_index + 1):
+            storage = self.dbs.get(f"storage_{i}")
+            if storage is None:
+                continue
+
+            async for doc in storage["movie"].find({}, {"title": 1, "telegram": 1}):
+                changed = False
+                for q in doc.get("telegram", []) or []:
+                    new_name = self._display_name(
+                        q.get("name") or "",
+                        {"title": doc.get("title"), "quality": q.get("quality")},
+                    )
+                    if new_name and new_name != (q.get("name") or ""):
+                        q["name"] = new_name
+                        changed = True
+                        fixed += 1
+                if changed:
+                    await storage["movie"].update_one(
+                        {"_id": doc["_id"]}, {"$set": {"telegram": doc["telegram"]}}
+                    )
+
+            async for doc in storage["tv"].find({}, {"title": 1, "seasons": 1}):
+                changed = False
+                for season in doc.get("seasons", []) or []:
+                    for ep in season.get("episodes", []) or []:
+                        for q in ep.get("telegram", []) or []:
+                            new_name = self._display_name(
+                                q.get("name") or "",
+                                {"title": doc.get("title"), "quality": q.get("quality")},
+                            )
+                            if new_name and new_name != (q.get("name") or ""):
+                                q["name"] = new_name
+                                changed = True
+                                fixed += 1
+                if changed:
+                    await storage["tv"].update_one(
+                        {"_id": doc["_id"]}, {"$set": {"seasons": doc["seasons"]}}
+                    )
+        return fixed
+
+    #----- One-off repair: entries that are parts of the same upload but were
+    #----- indexed as independent files (before caption-first split detection).
+    _PART_LABEL_RE = re.compile(
+        r"(?i)\b(?:parte|part|cd|disc|disk)\s*[-_. ]?\s*\d{1,3}\s*(?:\/|of|de)\s*\d{1,3}\b"
+    )
+    _MEDIA_EXT_RE = re.compile(r"(?i)\.(mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|zip)$")
+
+    @classmethod
+    def _merge_base(cls, name: str) -> Optional[str]:
+        value = strip_part_suffix((name or "").strip())
+        value = cls._PART_LABEL_RE.sub(" ", value)
+        value = cls._MEDIA_EXT_RE.sub("", value)
+        value = re.sub(r"[\s._\-]+", " ", value).strip().lower()
+        return value or None
+
+    _SIZE_RE = re.compile(r"(?i)([\d.]+)\s*(b|kb|mb|gb|tb)\b")
+
+    @classmethod
+    def _size_to_bytes(cls, label: str) -> int:
+        match = cls._SIZE_RE.search(label or "")
+        if not match:
+            return 0
+        try:
+            value = float(match.group(1))
+        except ValueError:
+            return 0
+        mult = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, "tb": 1024 ** 4}
+        return int(value * mult[match.group(2).lower()])
+
+    @classmethod
+    def _clean_entry_name(cls, name: str) -> str:
+        """Drop caption noise ("Parte 1/2", "Calidad: 1080p Peso: 3.73 GB")."""
+        value = strip_part_suffix((name or "").strip())
+        value = _CAPTION_META_TAIL_RE.sub("", value)
+        value = _CAPTION_PART_PATTERN.sub("", value)
+        value = re.sub(r"\s{2,}", " ", value).strip(" -–—.")
+        return value
+
+    async def _merge_quality_group(self, group: List[dict], fetch_sizes: bool = True) -> Optional[dict]:
+        """Fuse same-title entries into one split-quality entry with all parts."""
+        parts: List[dict] = []
+        for q in group:
+            if q.get("parts"):
+                parts.extend(q["parts"])
+                continue
+            try:
+                decoded = await decode_string(q.get("id"))
+            except Exception:
+                return None
+            if not isinstance(decoded, dict) or not decoded.get("chat_id") or not decoded.get("msg_id"):
+                return None
+            parts.append({
+                "part_number": len(parts) + 1,
+                "chat_id": int(decoded["chat_id"]),
+                "msg_id": int(decoded["msg_id"]),
+                "size_bytes": self._size_to_bytes(q.get("size")),
+            })
+
+        seen = set()
+        clean: List[dict] = []
+        for p in sorted(parts, key=lambda x: x.get("part_number") or 0):
+            key = (p.get("chat_id"), p.get("msg_id"))
+            if key in seen:
+                continue
+            seen.add(key)
+            clean.append({
+                "part_number": len(clean) + 1,
+                "chat_id": p.get("chat_id"),
+                "msg_id": p.get("msg_id"),
+                "size_bytes": p.get("size_bytes") or 0,
+            })
+        if not clean:
+            return None
+
+        # Parts recovered from a lone entry carry no size; ask Telegram for the
+        # real one so the total is not a fake "0B".
+        if fetch_sizes and any(not p["size_bytes"] for p in clean):
+            try:
+                from Backend.fastapi.routes.api_routes import _scan_client
+
+                client = _scan_client()
+                if client is not None:
+                    for p in clean:
+                        if p["size_bytes"]:
+                            continue
+                        msg = await client.get_messages(
+                            int(f"-100{p['chat_id']}"), int(p["msg_id"])
+                        )
+                        media = msg.video or msg.document if msg else None
+                        if media and media.file_size:
+                            p["size_bytes"] = int(media.file_size)
+            except Exception as e:
+                LOGGER.warning(f"[merge] could not fetch part sizes: {e}")
+
+        # Prefer the cleanest label: no "Parte 1/2", no trailing part number.
+        def _name_score(q: dict) -> tuple:
+            name = (q.get("name") or "").strip()
+            has_label = 1 if self._PART_LABEL_RE.search(name) else 0
+            return (has_label, len(name))
+
+        best = min(group, key=_name_score)
+        quality = next(
+            (str(q.get("quality") or "").strip() for q in group if q.get("quality")),
+            str(best.get("quality") or "").strip(),
+        )
+        # The stored name must not carry the caption noise ("Parte 1/2",
+        # "Calidad: 1080p Peso: 3.73 GB").
+        merged_name = self._clean_entry_name(best.get("name") or "")
+        if not merged_name:
+            merged_name = (best.get("name") or "").strip()
+        group_key = f"{clean[0]['chat_id']}:{quality}:{self._merge_base(best.get('name') or '')}"
+        part_id, total_size = await self._build_part_id_and_size(clean, None)
+        return {
+            "quality": quality,
+            "id": part_id,
+            "name": merged_name,
+            "size": total_size,
+            "group_key": group_key,
+            "parts": clean,
+            "caption": best.get("caption"),
+        }
+
+    async def merge_split_duplicates(self, fetch_sizes: bool = True) -> int:
+        merged_total = 0
+        for index in range(1, self.current_db_index + 1):
+            storage = self.dbs.get(f"storage_{index}")
+            if storage is None:
+                continue
+
+            async def fix_list(qualities: List[dict]) -> tuple[List[dict], int]:
+                if not qualities:
+                    return qualities, 0
+
+                def part_like(q: dict) -> bool:
+                    name = (q.get("name") or "").strip()
+                    if q.get("parts"):
+                        return True
+                    if self._PART_LABEL_RE.search(name):
+                        return True
+                    return strip_part_suffix(name) != name
+
+                groups: dict = {}
+                for q in qualities:
+                    if not part_like(q):
+                        continue
+                    base = self._merge_base(q.get("name") or "")
+                    if not base:
+                        continue
+                    # Same physical file: parts may report different (or missing)
+                    # quality labels, so the base alone decides the group.
+                    groups.setdefault(base, []).append(q)
+                changed = 0
+                result = list(qualities)
+                for key, group in groups.items():
+                    if len(group) < 2:
+                        continue
+                    info = await self._merge_quality_group(group, fetch_sizes)
+                    if not info:
+                        continue
+                    # Replace the first entry of the group, drop the rest.
+                    first = group[0]
+                    for pos, q in enumerate(result):
+                        if q is first:
+                            result[pos] = info
+                            break
+                    for q in group[1:]:
+                        result = [x for x in result if x is not q]
+                    changed += len(group) - 1
+
+                # Already-fused entries saved with fake "0B" sizes are rebuilt
+                # so the real part sizes (fetched from Telegram) replace them.
+                for pos, q in enumerate(result):
+                    entry_parts = q.get("parts") or []
+                    if not entry_parts:
+                        continue
+                    size_ok = (q.get("size") or "").strip() not in ("", "0B", "0 B")
+                    if size_ok and all(p.get("size_bytes") for p in entry_parts):
+                        continue
+                    info = await self._merge_quality_group([q], fetch_sizes)
+                    if info:
+                        result[pos] = info
+                        changed += 1
+
+                # Solo entries still carrying caption noise get a clean name.
+                for q in result:
+                    name = (q.get("name") or "").strip()
+                    if not name:
+                        continue
+                    cleaned = self._clean_entry_name(name)
+                    if not cleaned or cleaned == name:
+                        continue
+                    ext_m = self._MEDIA_EXT_RE.search(name)
+                    if ext_m and not self._MEDIA_EXT_RE.search(cleaned):
+                        cleaned = f"{cleaned}{ext_m.group(0).lower()}"
+                    q["name"] = cleaned
+                    changed += 1
+                return result, changed
+
+            async for doc in storage["movie"].find({}, {"telegram": 1}):
+                new_list, changed = await fix_list(doc.get("telegram") or [])
+                if changed:
+                    await storage["movie"].update_one(
+                        {"_id": doc["_id"]}, {"$set": {"telegram": new_list}}
+                    )
+                    merged_total += changed
+
+            async for doc in storage["tv"].find({}, {"seasons": 1}):
+                seasons = doc.get("seasons") or []
+                total_changed = 0
+                for season in seasons:
+                    for ep in season.get("episodes") or []:
+                        new_list, changed = await fix_list(ep.get("telegram") or [])
+                        if changed:
+                            ep["telegram"] = new_list
+                            total_changed += changed
+                if total_changed:
+                    await storage["tv"].update_one(
+                        {"_id": doc["_id"]}, {"$set": {"seasons": seasons}}
+                    )
+                    merged_total += total_changed
+        return merged_total
 
     async def _delete_split_part(self, part: dict) -> None:
         try:
@@ -1704,6 +2003,15 @@ class Database:
                 if not existing_episode:
                     existing_season["episodes"].append(episode)
                     continue
+
+                try:
+                    LOGGER.info(
+                        f"[TV] {title} S{int(season['season_number']):02d}"
+                        f"E{int(episode['episode_number']):02d} already exists — adding the file "
+                        f"as another quality instead of a new episode"
+                    )
+                except (TypeError, ValueError):
+                    pass
 
                 if episode.get("absolute_episode") is not None and not existing_episode.get("absolute_episode"):
                     existing_episode["absolute_episode"] = episode["absolute_episode"]

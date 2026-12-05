@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import secrets
 import shutil
 from datetime import datetime
@@ -38,6 +39,7 @@ from Backend.helper.requests_manager import (
     list_requests,
     popular_pending,
     search_titles,
+    search_titles_enriched,
     set_status,
     submit_request,
 )
@@ -75,7 +77,7 @@ from Backend.helper.subtitles import (
 )
 from Backend.logger import LOGGER
 import Backend.pyrofork.bot as botmod
-from Backend.helper.announcer import delete_announcement_async
+from Backend.helper.announcer import delete_announcement_async, announce_new_media
 from Backend.pyrofork.bot import (
     StreamBot,
     client_avg_mbps,
@@ -443,6 +445,30 @@ async def _resolve_speed_test_target(quality_id: str):
     return int(f"-100{raw_cid}"), int(msg_id), decoded
 
 
+#----- Read the original caption straight from Telegram (works for old files too)
+async def file_caption_api(quality_id: str = Query(...)) -> dict:
+    chat_id, msg_id, decoded = await _resolve_speed_test_target(quality_id)
+    if not chat_id or not msg_id:
+        raise HTTPException(status_code=422, detail="Invalid quality id.")
+    client = _scan_client()
+    if client is None:
+        raise HTTPException(status_code=503, detail="No Telegram client available.")
+    try:
+        message = await client.get_messages(chat_id, int(msg_id))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Could not read the message: {e}")
+    if not message or not getattr(message, "id", None):
+        raise HTTPException(status_code=404, detail="Message not found.")
+
+    caption = (getattr(message, "caption", None) or "").strip()
+    file_name = ""
+    if getattr(message, "document", None):
+        file_name = message.document.file_name or ""
+    elif getattr(message, "video", None):
+        file_name = message.video.file_name or ""
+    return {"caption": caption, "file_name": file_name}
+
+
 #----- Run a parallel download speed test across all connected clients
 async def speed_test_api(
     quality_id: str = Query(..., description="Encoded quality ID from DB"),
@@ -635,7 +661,7 @@ async def clear_stream_analytics_api() -> dict:
 #----- Public: search titles to request (by name, IMDb id or TMDB id)
 async def request_search_api(q: str) -> dict:
     try:
-        return {"status": "success", "data": await search_titles(q)}
+        return {"status": "success", "data": await search_titles_enriched(q)}
     except Exception as e:
         LOGGER.error(f"Request search error: {e}")
         return {"status": "error", "message": str(e), "data": []}
@@ -651,6 +677,7 @@ async def request_submit_api(payload: dict, client_ip: str) -> dict:
         year=payload.get("year"),
         poster=payload.get("poster"),
         client_ip=client_ip,
+        season_numbers=payload.get("season_numbers"),
     )
     return {"status": "success" if result.get("ok") else "error", **result}
 
@@ -1315,7 +1342,7 @@ async def manual_add_media_api(payload: dict) -> dict:
         except Exception:
             thumb_url = f"/thumb/{thumb_enc}"
 
-    #----- Split parts share one quality entry via a common group key
+    #----- Split parts share one quality entry via a common group key (upstream form)
     group_key = f"manual:{primary['chat_id']}:{quality}:{secrets.token_hex(6)}" if is_split else None
 
     tv_extra = {}
@@ -1356,6 +1383,7 @@ async def manual_add_media_api(payload: dict) -> dict:
         )
         if not updated_id:
             raise HTTPException(status_code=500, detail="Failed to add media (validation error).")
+        announce_new_media(metadata_info)
         await stamp_caption_by_ref(client, p_channel, p_msg, metadata_info)
 
     result_tmdb_id = base["tmdb_id"]
@@ -1808,7 +1836,7 @@ async def update_settings_api(payload: dict) -> dict:
         del payload["session_secret"]
 
     #----- Type coercion and validation
-    bool_keys = {"replace_mode", "duplicate_protection", "hide_catalog", "subscription", "show_proxy_and_non_proxy_both", "mediaflow_proxy", "announce_new_content", "delete_on_metadata_fail", "better_poster_enabled", "rpdb_enabled", "spatial_poster_enabled", "fanart_enabled", "fanart_shuffle", "fanart_low_res_poster"}
+    bool_keys = {"replace_mode", "duplicate_protection", "hide_catalog", "subscription", "show_proxy_and_non_proxy_both", "mediaflow_proxy", "announce_new_content", "notify_new_requests", "delete_on_metadata_fail", "better_poster_enabled", "rpdb_enabled", "spatial_poster_enabled", "fanart_enabled", "fanart_shuffle", "fanart_low_res_poster"}
     for key in bool_keys:
         if key in payload:
             payload[key] = bool(payload[key])
@@ -1931,6 +1959,11 @@ async def update_settings_api(payload: dict) -> dict:
             payload["announcement_channel"], "announcement channel"
         )
 
+    if "request_notify_channel" in payload and payload["request_notify_channel"]:
+        payload["request_notify_channel"] = _validate_channel_id(
+            payload["request_notify_channel"], "request notify channel"
+        )
+
     if "skip_channel" in payload and payload["skip_channel"]:
         payload["skip_channel"] = _validate_channel_id(
             payload["skip_channel"], "skip channel"
@@ -1940,7 +1973,7 @@ async def update_settings_api(payload: dict) -> dict:
     #----- Only AUTH ∩ ANIME is allowed, because an anime channel is an auth channel
     #----- that's flagged as anime (the receiver only indexes files from auth channels).
     _channel_fields = ("auth_channels", "manual_channels", "global_search_channels",
-                       "anime_channels", "announcement_channel", "skip_channel")
+                       "anime_channels", "announcement_channel", "request_notify_channel", "skip_channel")
     if any(field in payload for field in _channel_fields):
         current = SettingsManager.current()
 
@@ -1977,7 +2010,9 @@ async def update_settings_api(payload: dict) -> dict:
                 "admin_username", "admin_password", "session_secret", "http_proxy_url",
                 "cf_stream_url", "cf_stream_secret", "cf_stream_mode",
                 "mediaflow_password", "payment_instructions", "payment_qr_url",
-                "announcement_channel", "skip_channel"):
+                "announcement_channel", "request_notify_channel", "skip_channel",
+                "announcement_thread", "request_notify_thread",
+                "external_api_url", "external_api_token"):
         if key in payload and isinstance(payload[key], str):
             payload[key] = payload[key].strip()
 
@@ -2298,6 +2333,11 @@ async def cancel_scan_api() -> dict:
     return {"status": "success" if result.get("ok") else "error", **result}
 
 
+async def abort_scan_api() -> dict:
+    result = await scan_manager.abort()
+    return {"status": "success" if result.get("ok") else "error", **result}
+
+
 async def scan_status_api() -> dict:
     return {"status": "success", "data": scan_manager.get_status()}
 
@@ -2377,9 +2417,20 @@ LOG_FILE = "log.txt"
 
 
 #----- Aggregate content + system metrics across all storage DBs (was /stats)
+def _size_to_bytes(size_str) -> int:
+    if not size_str:
+        return 0
+    m = re.match(r"([\d.]+)\s*([A-Za-z]+)", str(size_str).strip())
+    if not m:
+        return 0
+    mult = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
+    return int(float(m.group(1)) * mult.get(m.group(2).upper(), 1))
+
+
 async def get_db_stats_api() -> dict:
     try:
         total_movies = total_tv = total_episodes = total_streams = total_db_size = 0
+        total_movies_bytes = total_tv_bytes = 0
 
         for i in range(1, db.current_db_index + 1):
             storage = db.dbs.get(f"storage_{i}")
@@ -2388,6 +2439,8 @@ async def get_db_stats_api() -> dict:
 
             total_movies += await storage["movie"].count_documents({})
             async for movie in storage["movie"].find({}, {"telegram": 1}):
+                for t in movie.get("telegram", []):
+                    total_movies_bytes += _size_to_bytes(t.get("size"))
                 total_streams += len(movie.get("telegram", []))
 
             total_tv += await storage["tv"].count_documents({})
@@ -2395,6 +2448,8 @@ async def get_db_stats_api() -> dict:
                 for season in show.get("seasons", []):
                     for episode in season.get("episodes", []):
                         total_episodes += 1
+                        for t in episode.get("telegram", []):
+                            total_tv_bytes += _size_to_bytes(t.get("size"))
                         total_streams += len(episode.get("telegram", []))
 
             try:
@@ -2402,6 +2457,7 @@ async def get_db_stats_api() -> dict:
             except Exception:
                 pass
 
+        total_bytes = total_movies_bytes + total_tv_bytes
         return {
             "status": "success",
             "data": {
@@ -2412,6 +2468,12 @@ async def get_db_stats_api() -> dict:
                 "streams": total_streams,
                 "uptime": get_readable_time(int(time() - StartTime)),
                 "db_size": get_readable_file_size(total_db_size),
+                "movies_bytes": total_movies_bytes,
+                "tv_bytes": total_tv_bytes,
+                "total_bytes": total_bytes,
+                "movies_readable": get_readable_file_size(total_movies_bytes),
+                "tv_readable": get_readable_file_size(total_tv_bytes),
+                "total_readable": get_readable_file_size(total_bytes),
                 "storage_dbs": db.current_db_index,
                 "auth_channels": len(SettingsManager.current().auth_channels),
             },
@@ -2681,7 +2743,12 @@ async def _session_rights(chat_id) -> dict:
     return {"manageable": False, "status": "not_admin", "reason": "Your session account is not an admin here."}
 
 
-async def bot_admin_scan_api() -> dict:
+_bot_admin_scan_state: dict = {
+    "running": False, "done": False, "result": None, "error": None,
+}
+
+
+async def _bot_admin_scan_payload() -> dict:
     if botmod.Userbot is None:
         return {"status": "error", "reason": "no_session",
                 "message": "Connect your Telegram session from the Settings page to manage channel admins."}
@@ -2734,6 +2801,39 @@ async def bot_admin_scan_api() -> dict:
         out.append(entry)
 
     return {"status": "success", "data": {"bots": bots, "channels": out}}
+
+
+async def _run_bot_admin_scan() -> None:
+    st = _bot_admin_scan_state
+    try:
+        st["result"] = await _bot_admin_scan_payload()
+        st["error"] = None
+    except Exception as e:
+        LOGGER.warning(f"[BotAdmin] scan failed: {e}")
+        st["result"] = None
+        st["error"] = str(e)
+    finally:
+        st["running"] = False
+        st["done"] = True
+
+
+async def bot_admin_scan_api() -> dict:
+    if _bot_admin_scan_state["running"]:
+        return {"status": "started", "message": "Scan already running."}
+    _bot_admin_scan_state.update({"running": True, "done": False, "result": None, "error": None})
+    asyncio.create_task(_run_bot_admin_scan())
+    return {"status": "started"}
+
+
+async def bot_admin_scan_status_api() -> dict:
+    st = _bot_admin_scan_state
+    if st["running"]:
+        return {"status": "running"}
+    if st["error"] is not None:
+        return {"status": "error", "message": f"Scan failed: {st['error']}"}
+    if st["done"] and isinstance(st["result"], dict):
+        return {"status": "done", "data": st["result"]}
+    return {"status": "idle"}
 
 
 async def _promote_one(chat_id, bot: dict, privileges: ChatPrivileges, _retry: bool = True) -> dict:

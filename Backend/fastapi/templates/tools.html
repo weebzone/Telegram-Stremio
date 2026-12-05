@@ -307,11 +307,29 @@
             <button class="btn btn-warning" id="rescan-btn" onclick="confirmRescan()">
                 <i class="fa-solid fa-arrows-rotate"></i> Rescan (wipe & re-index)
             </button>
-            <button class="btn btn-danger" id="scan-cancel-btn" onclick="cancelScan()" disabled>
-                <i class="fa-solid fa-stop"></i> Stop
+            <button class="btn btn-danger" id="scan-cancel-btn" onclick="cancelScan()" disabled title="Stop after the current batch (resumable)">
+                <i class="fa-solid fa-pause"></i> Pause
+            </button>
+            <button class="btn btn-danger" id="scan-abort-btn" onclick="abortScan()" disabled title="Cancel and discard the pending channels">
+                <i class="fa-solid fa-xmark"></i> Cancel
             </button>
         </div>
         <p class="hint mt-3" id="scan-error" style="color:var(--danger);display:none"></p>
+    </div>
+
+    <!-- ══ Fuse split parts ═════════════════════════════════════════════ -->
+    <div class="tool-card">
+        <div class="flex items-center justify-between flex-wrap gap-2">
+            <h2 style="margin-bottom:0"><i class="fa-solid fa-object-group"></i> Fuse split parts</h2>
+        </div>
+        <p class="hint mt-3 mb-4">
+            Fuses file entries that are parts of the same upload (<b>Parte 1/2</b>, <b>.mkv.001</b>, <b>part1.mkv</b>)
+            but were indexed as separate files. Nothing is deleted from Telegram.
+        </p>
+        <div class="flex flex-wrap gap-2">
+            <button id="fuse-btn" class="btn-primary" onclick="fuseSplitParts()"><i class="fa-solid fa-compress"></i> Run now</button>
+        </div>
+        <p id="fuse-status" class="text-sm mt-3"></p>
     </div>
 
     <!-- ══ Bot Admin Manager ════════════════════════════════════════════ -->
@@ -793,6 +811,33 @@ async function cancelScan() {
     }
 }
 
+async function abortScan() {
+    if (!confirm('Cancel this scan and discard the pending channels?\n\nYou can start a different scan right after.')) return;
+    try {
+        const res = await fetch('/api/admin/tools/scan/abort', { method: 'POST' });
+        const data = await res.json();
+        showToast(data.message || 'Scan cancelled.', data.ok ? 'success' : 'error', 'Scanner');
+        await pollScan();
+    } catch (e) {
+        showToast('Network error.', 'error', 'Error');
+    }
+}
+
+async function fuseSplitParts() {
+    const btn = document.getElementById('fuse-btn');
+    const out = document.getElementById('fuse-status');
+    btn.disabled = true;
+    out.textContent = 'Scanning the library…';
+    try {
+        const res = await fetch('/api/admin/tools/merge-split-parts', { method: 'POST' });
+        const data = await res.json();
+        out.textContent = data.message || 'Done.';
+    } catch (e) {
+        out.textContent = 'Failed: ' + e;
+    }
+    btn.disabled = false;
+}
+
 function startScanPolling() {
     if (scanTimer) clearInterval(scanTimer);
     pollScan();
@@ -827,6 +872,7 @@ function renderScan(s) {
     const bar = document.getElementById('scan-bar');
     const startBtn = document.getElementById('scan-start-btn');
     const cancelBtn = document.getElementById('scan-cancel-btn');
+    const abortBtn = document.getElementById('scan-abort-btn');
     const rescanBtn = document.getElementById('rescan-btn');
     const startLabel = document.getElementById('scan-start-label');
     const errEl = document.getElementById('scan-error');
@@ -837,17 +883,18 @@ function renderScan(s) {
             bar.classList.remove('indeterminate');
             bar.style.width = (s.progress || 0) + '%';
             document.getElementById('scan-current').textContent =
-                `Scanning ${name} · ${s.current_id}/${s.current_target_id} (${s.progress || 0}%)`;
+                `Scanning ${name} · ${c.processed || 0} processed · ${s.current_id}/${s.current_target_id} (${s.progress || 0}%)`;
         } else {
             bar.classList.add('indeterminate');
             document.getElementById('scan-current').textContent =
-                `Scanning ${name}` + (s.current_id ? ` · up to msg #${s.current_id}` : '');
+                `Scanning ${name} · ${c.processed || 0} processed` + (s.current_id ? ` · msg #${s.current_id}` : '');
         }
-        startBtn.disabled = true; rescanBtn.disabled = true; cancelBtn.disabled = false;
+        startBtn.disabled = true; rescanBtn.disabled = true; cancelBtn.disabled = false; abortBtn.disabled = false;
         errEl.style.display = 'none';
     } else {
         bar.classList.remove('indeterminate');
         startBtn.disabled = false; rescanBtn.disabled = false; cancelBtn.disabled = true;
+        abortBtn.disabled = !s.resumable;
 
         if (s.resumable) {
             startLabel.textContent = 'Resume Scan';
@@ -1230,6 +1277,8 @@ const BA_SESSION = {
     unknown:           '<span class="ba-cell ba-muted"><i class="fa-solid fa-question"></i> Unknown</span>',
 };
 
+let baPollTimer = null;
+
 async function loadBotAdmin() {
     const body = document.getElementById('ba-body');
     if (!body) return;
@@ -1241,21 +1290,44 @@ async function loadBotAdmin() {
     try {
         const res = await fetch('/api/admin/tools/bot-admin/scan');
         const data = await res.json();
-        loading.style.display = 'none';
-        if (data.status !== 'success') {
+        if (data.status === 'error') {
+            loading.style.display = 'none';
             errEl.style.display = ''; errEl.textContent = data.message || 'Scan failed.';
             pill.className = 'status-pill status-error'; pill.textContent = 'Error';
             return;
         }
-        baData = data.data;
-        renderBotAdmin();
-        body.style.display = '';
-        pill.className = 'status-pill status-idle'; pill.textContent = 'Ready';
+        if (baPollTimer) clearInterval(baPollTimer);
+        baPollTimer = setInterval(pollBotAdminScan, 2000);
     } catch (e) {
         loading.style.display = 'none';
         errEl.style.display = ''; errEl.textContent = 'Network error while scanning.';
         pill.className = 'status-pill status-error'; pill.textContent = 'Error';
     }
+}
+
+async function pollBotAdminScan() {
+    const body = document.getElementById('ba-body');
+    const loading = document.getElementById('ba-loading');
+    const errEl = document.getElementById('ba-error');
+    const pill = document.getElementById('ba-status-pill');
+    let data;
+    try {
+        const res = await fetch('/api/admin/tools/bot-admin/scan/status');
+        data = await res.json();
+    } catch (e) { return; }
+    if (data.status === 'running' || data.status === 'idle' || data.status === 'started') return;
+    if (baPollTimer) { clearInterval(baPollTimer); baPollTimer = null; }
+    loading.style.display = 'none';
+    const payload = data.data;
+    if (data.status === 'error' || !payload || payload.status !== 'success') {
+        errEl.style.display = ''; errEl.textContent = (payload && payload.message) || data.message || 'Scan failed.';
+        pill.className = 'status-pill status-error'; pill.textContent = 'Error';
+        return;
+    }
+    baData = payload.data;
+    renderBotAdmin();
+    body.style.display = '';
+    pill.className = 'status-pill status-idle'; pill.textContent = 'Ready';
 }
 
 function renderBotAdmin() {

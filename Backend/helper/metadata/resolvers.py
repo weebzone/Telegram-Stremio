@@ -2,7 +2,7 @@
 
 Anime  : Kitsu > TVDB > TMDB > Cinemeta
 Movies : TMDB > Cinemeta
-Series : TVDB > Cinemeta > TMDB
+Series : TMDB > TVDB > Cinemeta
 """
 from __future__ import annotations
 
@@ -30,8 +30,13 @@ async def resolve_movie(
         if movie:
             return tmdb.build_movie_payload(movie, quality, encoded_string)
 
-    # Explicit IMDb id → Cinemeta
+    # Explicit IMDb id → TMDB first (Spanish metadata), then Cinemeta
     if imdb_id and explicit_imdb:
+        mapped_tmdb = await tmdb.find_by_imdb(imdb_id, "movie")
+        if mapped_tmdb:
+            movie = await tmdb.details("movie", mapped_tmdb)
+            if movie:
+                return tmdb.build_movie_payload(movie, quality, encoded_string)
         try:
             detail = await cinemeta.cached_detail(imdb_id, "movie")
             if detail:
@@ -72,7 +77,7 @@ async def resolve_movie(
     return None
 
 
-# ── Series: TVDB > Cinemeta > TMDB ────────────────────────────────────────────
+# ── Series: TMDB > TVDB > Cinemeta ────────────────────────────────────────────
 
 async def resolve_series(
     title: str,
@@ -93,6 +98,12 @@ async def resolve_series(
             return tmdb.build_tv_payload(tv, ep, season, episode, quality, encoded_string)
 
     if imdb_id and explicit_imdb:
+        mapped_tmdb = await tmdb.find_by_imdb(imdb_id, "tv")
+        if mapped_tmdb:
+            tv = await tmdb.details("tv", mapped_tmdb)
+            if tv:
+                ep = await tmdb.episode_details(mapped_tmdb, season, episode)
+                return tmdb.build_tv_payload(tv, ep, season, episode, quality, encoded_string)
         try:
             detail = await cinemeta.cached_detail(imdb_id, "tvSeries")
             ep = await cinemeta.cached_season(imdb_id, season, episode)
@@ -103,7 +114,20 @@ async def resolve_series(
         except Exception as e:
             LOGGER.warning(f"Cinemeta explicit TV fetch failed [{imdb_id}]: {e}")
 
-    # 1) TVDB
+    # 1) TMDB (priority)
+    if not tmdb_id:
+        hit = await tmdb.safe_search(title, "tv", year)
+        if hit:
+            tmdb_id = hit.id
+    if tmdb_id:
+        tv = await tmdb.details("tv", tmdb_id)
+        if tv:
+            ep = await tmdb.episode_details(tmdb_id, season, episode)
+            LOGGER.info(f"[SERIES] TMDB hit for '{title}' S{season:02d}E{episode:02d}")
+            return tmdb.build_tv_payload(tv, ep, season, episode, quality, encoded_string)
+    LOGGER.info(f"[SERIES] TMDB miss for '{title}' -> TVDB")
+
+    # 2) TVDB
     try:
         result = await tvdb.fetch_series_metadata(
             title, season, episode, encoded_string, year=year, quality=quality
@@ -114,7 +138,7 @@ async def resolve_series(
     except Exception as e:
         LOGGER.warning(f"[SERIES] TVDB error for '{title}': {e}")
 
-    # 2) Cinemeta
+    # 3) Cinemeta
     LOGGER.info(f"[SERIES] TVDB miss for '{title}' -> Cinemeta")
     if not imdb_id:
         imdb_id = await cinemeta.safe_search(title, "tvSeries", year)
@@ -134,18 +158,6 @@ async def resolve_series(
                 )
         except Exception as e:
             LOGGER.warning(f"Cinemeta TV fetch failed [{title}]: {e}")
-
-    # 3) TMDB
-    LOGGER.info(f"[SERIES] Cinemeta miss for '{title}' -> TMDB")
-    if not tmdb_id:
-        hit = await tmdb.safe_search(title, "tv", year)
-        if hit:
-            tmdb_id = hit.id
-    if tmdb_id:
-        tv = await tmdb.details("tv", tmdb_id)
-        if tv:
-            ep = await tmdb.episode_details(tmdb_id, season, episode)
-            return tmdb.build_tv_payload(tv, ep, season, episode, quality, encoded_string)
 
     LOGGER.info(f"[SERIES] No metadata for '{title}' S{season:02d}E{episode:02d}")
     return None

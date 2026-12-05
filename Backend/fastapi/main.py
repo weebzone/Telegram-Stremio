@@ -6,7 +6,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from Backend import __version__
+from Backend import __version__, db
+from Backend.fastapi.security.permissions import OWNER_ONLY_SETTINGS
 from Backend.fastapi.themes import get_theme, theme_key
 from Backend.fastapi.routes.api_routes import (
     add_custom_catalog_item_api,
@@ -18,6 +19,7 @@ from Backend.fastapi.routes.api_routes import (
     cancel_dbcheck_api,
     cancel_duplicate_check_api,
     cancel_scan_api,
+    abort_scan_api,
     clear_cache_api,
     clear_stream_analytics_api,
     create_custom_catalog_api,
@@ -70,6 +72,7 @@ from Backend.fastapi.routes.api_routes import (
     get_system_stats_api,
     get_tools_channels_api,
     bot_admin_scan_api,
+    bot_admin_scan_status_api,
     bot_admin_apply_api,
     bot_admin_apply_status_api,
     clear_manual_session_api,
@@ -102,6 +105,7 @@ from Backend.fastapi.routes.api_routes import (
     set_media_visibility_api,
     search_media_rescan_api,
     tag_media_api,
+    file_caption_api,
     speed_test_api,
     speed_test_stream_api,
     start_dbcheck_api,
@@ -121,6 +125,9 @@ from Backend.fastapi.routes.stream_routes import router as stream_router
 from Backend.fastapi.routes.cf_routes import router as cf_router
 from Backend.fastapi.routes.stremio_routes import router as stremio_router
 from Backend.fastapi.routes.webdav_routes import router as webdav_router
+from Backend.fastapi.routes.admin_users_routes import router as admin_users_router
+from Backend.fastapi.routes.imports_routes import router as imports_router
+from Backend.fastapi.routes.incomplete_routes import router as incomplete_router
 from Backend.fastapi.routes.template_routes import (
     admin_access_page,
     admin_dashboard_page,
@@ -130,10 +137,14 @@ from Backend.fastapi.routes.template_routes import (
     custom_catalogs_page,
     dashboard_page,
     edit_media_page,
+    imports_page,
+    incomplete_page,
     login_page,
     login_post,
     logout,
     media_management_page,
+    media_coverage_api,
+    media_coverage_refresh_api,
     settings_page,
     set_theme,
     tools_page,
@@ -167,8 +178,61 @@ except Exception:
 @app.on_event("startup")
 async def _startup():
     asyncio.create_task(decay_client_failures())
+    #----- Ensure the settings-based owner exists as an admin (never locks out).
+    try:
+        from Backend.helper import admin_users
+        asyncio.create_task(admin_users.ensure_owner())
+    except Exception as e:
+        print(f"[STARTUP] ensure_owner skipped: {e}")
+
     from Backend.helper.version_check import version_check_loop
     asyncio.create_task(version_check_loop())
+
+    #----- Make sure enabled auto catalogs have documents (they drive the UI lists)
+    async def _ensure_auto_catalogs():
+        try:
+            from Backend.helper.auto_catalog import ensure_auto_catalog_docs
+            await ensure_auto_catalog_docs(db)
+        except Exception as e:
+            print(f"[STARTUP] ensure_auto_catalog_docs skipped: {e}")
+
+    asyncio.create_task(_ensure_auto_catalogs())
+
+    #----- One-off: rename file entries saved as just "1080p.mkv"
+    async def _fix_quality_only_names():
+        try:
+            state = await db.dbs["tracking"]["state"].find_one({"_id": "display_name_fix"})
+            if state and state.get("done"):
+                return
+            count = await db.fix_quality_only_names()
+            await db.dbs["tracking"]["state"].update_one(
+                {"_id": "display_name_fix"},
+                {"$set": {"done": True, "fixed": count}},
+                upsert=True,
+            )
+            print(f"[STARTUP] Renamed {count} quality-only file entries")
+        except Exception as e:
+            print(f"[STARTUP] display-name fix skipped: {e}")
+
+    asyncio.create_task(_fix_quality_only_names())
+
+    #----- One-off: fuse split parts that were indexed as independent files
+    async def _merge_split_duplicates():
+        try:
+            state = await db.dbs["tracking"]["state"].find_one({"_id": "split_merge_fix_v2"})
+            if state and state.get("done"):
+                return
+            count = await db.merge_split_duplicates(fetch_sizes=False)
+            await db.dbs["tracking"]["state"].update_one(
+                {"_id": "split_merge_fix_v2"},
+                {"$set": {"done": True, "merged": count}},
+                upsert=True,
+            )
+            print(f"[STARTUP] Fused {count} split-part entries")
+        except Exception as e:
+            print(f"[STARTUP] split-merge fix skipped: {e}")
+
+    asyncio.create_task(_merge_split_duplicates())
 
 
 #----- Streaming and Stremio routers
@@ -176,6 +240,9 @@ app.include_router(stream_router)
 app.include_router(cf_router)
 app.include_router(stremio_router)
 app.include_router(webdav_router)
+app.include_router(admin_users_router)
+app.include_router(imports_router)
+app.include_router(incomplete_router)
 
 
 #----- Public routes (no authentication)
@@ -285,8 +352,11 @@ async def open_in_app(app_name: str, media_type: str, content_id: str):
 
 
 #----- Protected routes (authentication required)
-@app.get("/", response_class=HTMLResponse)
+@app.get("/")
 async def root(request: Request, _: bool = Depends(require_auth)):
+    #----- Uploaders have no dashboard: land them straight on Media
+    if getattr(request.state, "role", None) == "uploader":
+        return RedirectResponse(url="/media/manage", status_code=302)
     return await dashboard_page(request, _)
 
 @app.get("/admin/dashboard", response_class=HTMLResponse)
@@ -304,6 +374,15 @@ async def custom_catalogs(request: Request, _: bool = Depends(require_auth)):
 @app.get("/media/edit", response_class=HTMLResponse)
 async def edit_media(request: Request, tmdb_id: int, db_index: int, media_type: str, _: bool = Depends(require_auth)):
     return await edit_media_page(request, tmdb_id, db_index, media_type, _)
+
+@app.get("/api/media/coverage/{tmdb_id}")
+async def api_media_coverage(request: Request, tmdb_id: int, db_index: int = Query(1), refresh: bool = Query(False), _: bool = Depends(require_auth)):
+    return await media_coverage_api(request, tmdb_id, db_index, refresh, _)
+
+@app.post("/api/media/coverage/{tmdb_id}/refresh")
+async def api_media_coverage_refresh(request: Request, tmdb_id: int, db_index: int = Query(1), _: bool = Depends(require_auth)):
+    return await media_coverage_refresh_api(request, tmdb_id, db_index, _)
+
 
 @app.get("/api/media/list")
 async def list_media(
@@ -502,6 +581,10 @@ async def update_request(request_id: str, payload: dict, _: bool = Depends(requi
 async def delete_request_route(request_id: str, _: bool = Depends(require_auth)):
     return await delete_request_api(request_id)
 
+@app.get("/api/admin/media/file-caption")
+async def media_file_caption(quality_id: str = Query(...), _: bool = Depends(require_auth)):
+    return await file_caption_api(quality_id)
+
 @app.get("/api/system/speedtest")
 async def speed_test(
     quality_id: str = Query(...),
@@ -693,7 +776,10 @@ async def get_settings(_: bool = Depends(require_auth)):
     return await get_settings_api()
 
 @app.put("/api/admin/settings")
-async def update_settings(payload: dict, _: bool = Depends(require_auth)):
+async def update_settings(payload: dict, request: Request, _: bool = Depends(require_auth)):
+    if getattr(request.state, "role", None) != "owner":
+        for key in OWNER_ONLY_SETTINGS:
+            payload.pop(key, None)
     return await update_settings_api(payload)
 
 
@@ -792,6 +878,16 @@ async def admin_restart(_: bool = Depends(require_auth)):
     return await restart_app_api()
 
 
+@app.get("/admin/imports", response_class=HTMLResponse)
+async def admin_imports(request: Request, _: bool = Depends(require_auth)):
+    return await imports_page(request, _)
+
+
+@app.get("/media/incomplete", response_class=HTMLResponse)
+async def media_incomplete(request: Request, _: bool = Depends(require_auth)):
+    return await incomplete_page(request, _)
+
+
 #----- Tools (WebUI replacement for /scan, /rescan, /dbcheck bot commands)
 @app.get("/admin/tools", response_class=HTMLResponse)
 async def admin_tools(request: Request, _: bool = Depends(require_auth)):
@@ -804,6 +900,10 @@ async def tools_channels(_: bool = Depends(require_auth)):
 @app.get("/api/admin/tools/bot-admin/scan")
 async def tools_bot_admin_scan(_: bool = Depends(require_auth)):
     return await bot_admin_scan_api()
+
+@app.get("/api/admin/tools/bot-admin/scan/status")
+async def tools_bot_admin_scan_status(_: bool = Depends(require_auth)):
+    return await bot_admin_scan_status_api()
 
 @app.post("/api/admin/tools/bot-admin/apply")
 async def tools_bot_admin_apply(payload: dict, _: bool = Depends(require_auth)):
@@ -837,9 +937,33 @@ async def tools_scan_start(payload: dict, _: bool = Depends(require_auth)):
 async def tools_scan_cancel(_: bool = Depends(require_auth)):
     return await cancel_scan_api()
 
+@app.post("/api/admin/tools/scan/abort")
+async def tools_scan_abort(_: bool = Depends(require_auth)):
+    return await abort_scan_api()
+
 @app.get("/api/admin/tools/scan/status")
 async def tools_scan_status(_: bool = Depends(require_auth)):
     return await scan_status_api()
+
+_merge_split_state = {"running": False}
+
+@app.post("/api/admin/tools/merge-split-parts")
+async def tools_merge_split_parts(_: bool = Depends(require_auth)):
+    if _merge_split_state["running"]:
+        return {"ok": False, "message": "Already running."}
+    _merge_split_state["running"] = True
+    try:
+        count = await db.merge_split_duplicates()
+        return {"ok": True, "merged": count, "message": f"Fused {count} split-part entries."}
+    except Exception as e:
+        return {"ok": False, "message": f"Failed: {e}"}
+    finally:
+        _merge_split_state["running"] = False
+
+@app.post("/api/admin/settings/cf-test")
+async def admin_settings_cf_test(payload: dict, _: bool = Depends(require_auth)):
+    from Backend.helper.cf_stream import test_worker
+    return await test_worker(payload.get("url"), payload.get("secret"))
 
 @app.post("/api/admin/tools/dbcheck/start")
 async def tools_dbcheck_start(_: bool = Depends(require_auth)):
