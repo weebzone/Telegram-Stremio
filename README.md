@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://iili.io/KhN0ztj.png" alt="Logo" width="400"/>
+  <img src="assets/brand/banner.png" alt="Telegram Stremio — Media Server" width="720"/>
 </p>
 
 <p align="center">
