@@ -232,10 +232,13 @@ async def pwa_manifest(request: Request):
 async def pwa_icon(request: Request):
     theme = get_theme(theme_key(request))
     primary = theme["colors"]["primary"]
+    on = theme["colors"]["on_primary"]
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
         f'<rect width="512" height="512" rx="96" fill="{primary}"/>'
-        f'<path d="M200 152l176 104-176 104z" fill="{theme["colors"]["on_primary"]}"/>'
+        f'<g transform="translate(0 0) scale(4.2667)" fill="{on}">'
+        f'<rect x="9" y="38" width="102" height="44" rx="14" fill="none" stroke="{on}" stroke-opacity=".4" stroke-width="4"/><rect x="17" y="53" width="24" height="14" rx="7"/><circle cx="51" cy="60" r="6.5"/><circle cx="66" cy="60" r="6.5"/><circle cx="81" cy="60" r="6.5"/><path d="M93 50L104 60L93 70Z" stroke="{on}" stroke-width="6" stroke-linejoin="round"/>'
+        f'</g>'
         f'</svg>'
     )
     return Response(

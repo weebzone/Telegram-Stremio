@@ -506,7 +506,7 @@ if (!navigator.clipboard) Object.defineProperty(navigator, 'clipboard', { value:
 <div id="nav-progress" aria-hidden="true"></div>
 {% if current_user %}
 <aside id="rail" aria-label="Primary">
-    <a href="/" class="rail-logo" aria-label="Home"><i class="fa-solid fa-play text-sm"></i></a>
+    <a href="/" class="rail-logo" aria-label="Home"><svg viewBox="6 35 108 50" fill="currentColor" aria-hidden="true" style="width:74%;height:auto;display:block"><rect x="9" y="38" width="102" height="44" rx="14" fill="none" stroke="currentColor" stroke-opacity=".4" stroke-width="4"/><rect x="17" y="53" width="24" height="14" rx="7"/><circle cx="51" cy="60" r="6.5"/><circle cx="66" cy="60" r="6.5"/><circle cx="81" cy="60" r="6.5"/><path d="M93 50L104 60L93 70Z" stroke="currentColor" stroke-width="6" stroke-linejoin="round"/></svg></a>
     <nav class="rail-nav">
         {% for href, label, icon, prefix in nav %}
         <a href="{{ href }}" class="rail-item" {% if is_active(prefix) %}aria-current="page"{% endif %}>
@@ -537,7 +537,7 @@ if (!navigator.clipboard) Object.defineProperty(navigator, 'clipboard', { value:
 </div>
 
 <header id="topbar">
-    <a href="/" class="brand"><span class="brand-mark"><i class="fa-solid fa-play"></i></span><span class="truncate">TG Stremio</span></a>
+    <a href="/" class="brand"><span class="brand-mark"><svg viewBox="6 35 108 50" fill="currentColor" aria-hidden="true" style="width:74%;height:auto;display:block"><rect x="9" y="38" width="102" height="44" rx="14" fill="none" stroke="currentColor" stroke-opacity=".4" stroke-width="4"/><rect x="17" y="53" width="24" height="14" rx="7"/><circle cx="51" cy="60" r="6.5"/><circle cx="66" cy="60" r="6.5"/><circle cx="81" cy="60" r="6.5"/><path d="M93 50L104 60L93 70Z" stroke="currentColor" stroke-width="6" stroke-linejoin="round"/></svg></span><span class="truncate">TG Stremio</span></a>
     <button type="button" class="icon-btn" id="theme-cycle" aria-label="Change theme"><i class="fa-solid fa-circle-half-stroke"></i></button>
 </header>
 
