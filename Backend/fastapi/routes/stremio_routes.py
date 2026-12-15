@@ -30,6 +30,7 @@ from Backend.helper.metadata import resolve_cover_url, COMBINED_SEASON, COMBINED
 from Backend.helper.database import convert_objectid_to_str
 from Backend.helper.split_files import parse_combined_episodes, combined_name_key
 from Backend.helper.settings_manager import SettingsManager
+from Backend.helper.visibility import token_can_view
 from Backend.helper.stream_formatter import format_stream
 from Backend.helper.subtitles import get_subtitles_for, stremio_subtitle_entries
 from Backend.logger import LOGGER
@@ -214,23 +215,7 @@ def _effective_visibility(catalog: dict, item: dict) -> tuple:
     return (catalog.get("visibility") or "public"), (catalog.get("allowed_tokens") or [])
 
 
-#----- Whether a token may see content with the given visibility
-def _token_can_view(mode: str, allowed_tokens: list, token_data: Optional[dict] = None) -> bool:
-    if not token_data:
-        return mode == "public"
-    user_id = token_data.get("user_id")
-    try:
-        if user_id is not None and int(user_id) == int(Telegram.OWNER_ID):
-            return True
-    except (TypeError, ValueError):
-        pass
-    if mode == "owner":
-        return False
-    if mode == "tokens":
-        return token_data.get("token") in (allowed_tokens or [])
-    if SettingsManager.current().subscription:
-        return not token_data.get("subscription_expired")
-    return True
+_token_can_view = token_can_view
 
 
 #----- Mongo filter that hides owner-only / restricted titles from a token

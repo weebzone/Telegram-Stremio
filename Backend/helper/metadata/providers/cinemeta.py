@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -146,6 +146,40 @@ async def get_season(imdb_id: str, season_id, episode_id) -> Dict[str, Any]:
         except (TypeError, ValueError):
             continue
     return {}
+
+
+def _video_fields(video: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        "title": video.get("title") or video.get("name") or "",
+        "image": video.get("thumbnail") or "",
+        "plot": video.get("overview") or video.get("description") or "",
+        "released": video.get("released") or video.get("firstAired") or "",
+    }
+
+
+async def get_series_episode_map(imdb_id: str) -> Dict[Tuple[int, int], Dict[str, str]]:
+    data = await _fetch_json(f"{BASE_URL}/meta/series/{imdb_id}.json")
+    if data is None:
+        raise LookupError(f"Cinemeta series fetch failed for {imdb_id}")
+    episodes: Dict[Tuple[int, int], Dict[str, str]] = {}
+    for video in ((data.get("meta") or {}).get("videos") or []):
+        try:
+            key = (int(video.get("season")), int(video.get("episode")))
+        except (TypeError, ValueError):
+            continue
+        episodes.setdefault(key, _video_fields(video))
+    return episodes
+
+
+async def cached_series_episodes(imdb_id: str) -> Dict[Tuple[int, int], Dict[str, str]]:
+    async def _produce():
+        return await get_series_episode_map(imdb_id)
+
+    try:
+        return await cached_call(IMDB_CACHE, f"series_episodes:{imdb_id}", "imdb_series_episodes", _produce)
+    except Exception as e:
+        LOGGER.warning(f"Cinemeta episode list unavailable for {imdb_id}: {e}")
+        return {}
 
 
 async def safe_search(title: str, type_: str, year: Optional[int] = None) -> str | None:

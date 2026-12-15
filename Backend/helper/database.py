@@ -1,10 +1,12 @@
+import functools
 import re
 import secrets
 import string
+import sys
 import time
 from asyncio import create_task, gather
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import motor.motor_asyncio
 from bson import ObjectId
@@ -33,6 +35,49 @@ def convert_objectid_to_str(document: Dict[str, Any]) -> Dict[str, Any]:
 
 
 META_PROJECTION = {"telegram": 0, "seasons": 0}
+_EMPTY_METADATA = {"imdb_id": None, "release_year": None, "rating": None, "genres": [], "cast": []}
+
+
+def invalidate_webdav_cache() -> None:
+    module = sys.modules.get("Backend.helper.webdav_fs")
+    fs = getattr(module, "fs", None)
+    if fs is None:
+        return
+    try:
+        fs.invalidate()
+    except Exception as e:
+        LOGGER.warning(f"WebDAV cache invalidation failed: {e}")
+
+
+def mark_webdav_cache_stale() -> None:
+    module = sys.modules.get("Backend.helper.webdav_fs")
+    fs = getattr(module, "fs", None)
+    if fs is None:
+        return
+    try:
+        fs.mark_stale()
+    except Exception as e:
+        LOGGER.warning(f"WebDAV cache refresh scheduling failed: {e}")
+
+
+def _marks_webdav_stale(func):
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            mark_webdav_cache_stale()
+    return wrapper
+
+
+def _invalidates_webdav(func):
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            invalidate_webdav_cache()
+    return wrapper
 _COUNT_TTL = 60
 _count_cache = BoundedDict(500)
 
@@ -242,6 +287,7 @@ class Database:
             result.append(entry)
         return result
 
+    @_invalidates_webdav
     async def reload_extra_databases(self, new_extra_uris: List[str]) -> Dict[str, Any]:
         old_extra = self.db_uris[2:]
         new_extra = [u.strip() for u in (new_extra_uris or []) if u and u.strip()]
@@ -700,6 +746,7 @@ class Database:
         return result.modified_count > 0
 
     #----- Stamp visibility onto media documents referenced by the given catalog items
+    @_invalidates_webdav
     async def _apply_visibility_to_docs(self, items: List[dict], visibility: str, allowed_tokens: List[str]) -> None:
         groups: Dict[Tuple[int, str], List[int]] = {}
         for it in items or []:
@@ -735,6 +782,7 @@ class Database:
         return groups
 
     #----- Lock the given titles to a single catalog (source of truth on the docs)
+    @_invalidates_webdav
     async def _apply_exclusivity_to_docs(self, items: List[dict], catalog_id: str, searchable: bool) -> None:
         for (db_index, collection), ids in self._group_items_by_storage(items).items():
             db_key = f"storage_{db_index}"
@@ -750,6 +798,7 @@ class Database:
                 LOGGER.error(f"_apply_exclusivity_to_docs failed for {db_key}.{collection}: {e}")
 
     #----- Unlock the given titles so they return to default/auto/other catalogs
+    @_invalidates_webdav
     async def _clear_exclusivity_from_docs(self, items: List[dict]) -> None:
         for (db_index, collection), ids in self._group_items_by_storage(items).items():
             db_key = f"storage_{db_index}"
@@ -824,6 +873,7 @@ class Database:
             return False
 
     #----- Set a title's own visibility (source of truth for default + custom catalogs)
+    @_invalidates_webdav
     async def set_media_visibility(
         self, tmdb_id: int, db_index: int, media_type: str,
         visibility: str, allowed_tokens: Optional[List[str]] = None,
@@ -1126,6 +1176,7 @@ class Database:
         _count_cache[key] = (time.time(), count)
         return count
 
+    @_invalidates_webdav
     async def _move_document(
         self, collection_name: str, document: dict, old_db_index: int
     ) -> bool:
@@ -1157,6 +1208,7 @@ class Database:
         return "tv" if str(media_type).lower() in ("tv", "series") else "movie"
 
     #----- Load a doc by tmdb_id, apply an async mutator, and save only if it changed
+    @_invalidates_webdav
     async def _edit_media_doc(self, collection_name: str, tmdb_id: int, db_index: int, mutate) -> bool:
         db_key = f"storage_{db_index}"
         doc = await self.dbs[db_key][collection_name].find_one({"tmdb_id": tmdb_id})
@@ -1237,6 +1289,7 @@ class Database:
         return None
 
     #----- Edited caption: the stored file name follows it (a split file takes part 1's caption)
+    @_marks_webdav_stale
     async def rename_media_part(self, channel: int, msg_id: int, name: str) -> bool:
         legacy_hash = await encode_string({"chat_id": channel, "msg_id": msg_id})
         part_match = {"$elemMatch": {"chat_id": channel, "msg_id": msg_id}}
@@ -1266,6 +1319,7 @@ class Database:
                 return changed
         return False
 
+    @_invalidates_webdav
     async def remove_media_part(self, channel: int, msg_id: int) -> bool:
         try:
             legacy_hash = await encode_string({"chat_id": channel, "msg_id": msg_id})
@@ -1559,6 +1613,7 @@ class Database:
         existing_qualities.append(quality_to_update)
         return existing_qualities
 
+    @_marks_webdav_stale
     async def update_movie(self, movie_data: MovieSchema, status: Optional[dict] = None) -> Optional[ObjectId]:
         try:
             movie_dict = movie_data.dict()
@@ -1631,6 +1686,7 @@ class Database:
             if any(keyword in str(e).lower() for keyword in ["storage", "quota"]):
                 return await self._handle_storage_error(self.update_movie, movie_data, total_storage_dbs=total_storage_dbs)
 
+    @_marks_webdav_stale
     async def update_tv_show(self, tv_show_data: TVShowSchema, status: Optional[dict] = None) -> Optional[ObjectId]:
         try:
             tv_show_dict = tv_show_data.dict()
@@ -2049,6 +2105,7 @@ class Database:
                 ordered.append(document)
         return ordered
 
+    @_invalidates_webdav
     async def update_document(
         self, media_type: str, tmdb_id: int, db_index: int, update_data: Dict[str, Any]
     ):
@@ -2122,6 +2179,7 @@ class Database:
         except Exception as e:
             LOGGER.error(f"Failed to queue file for deletion: {e}")
 
+    @_invalidates_webdav
     async def delete_document(self, media_type: str, tmdb_id: int, db_index: int) -> bool:
         db_key = f"storage_{db_index}"
         collection_name = self._collection_for(media_type)
@@ -2170,6 +2228,7 @@ class Database:
 
         return None
 
+    @_invalidates_webdav
     async def delete_media_by_stream_id(self, stream_id_hash: str, delete_file: bool = False) -> bool:
         for i in range(1, self.current_db_index + 1):
             db = self.dbs[f"storage_{i}"]
@@ -2783,12 +2842,25 @@ class Database:
                 )
         return merged
 
+    @staticmethod
+    def _metadata_identity_changed(current_doc: dict, metadata: Dict[str, Any]) -> bool:
+        new_imdb = metadata.get("imdb_id")
+        current_imdb = current_doc.get("imdb_id")
+        if new_imdb and current_imdb:
+            return new_imdb != current_imdb
+        new_tmdb = metadata.get("tmdb_id")
+        if new_tmdb in (None, ""):
+            return bool(new_imdb)
+        return str(new_tmdb).strip() != str(current_doc.get("tmdb_id")).strip()
+
+    @_invalidates_webdav
     async def replace_media_metadata(
         self,
         media_type: str,
         tmdb_id: int,
         db_index: int,
-        metadata: Dict[str, Any]
+        metadata: Dict[str, Any],
+        episode_refresher: Optional[Callable[[dict], Awaitable[List[dict]]]] = None,
     ) -> Optional[dict]:
         db_key = f"storage_{db_index}"
         collection_name = self._collection_for(media_type)
@@ -2799,9 +2871,12 @@ class Database:
             return None
 
         source_id = current_doc["_id"]
+        identity_changed = self._metadata_identity_changed(current_doc, metadata)
 
         def _pick(key: str):
             new_value = metadata.get(key)
+            if identity_changed:
+                return _EMPTY_METADATA.get(key, "") if new_value is None else new_value
             if new_value in (None, "", [], {}, 0, 0.0, "0"):
                 return current_doc.get(key)
             return new_value
@@ -2846,6 +2921,17 @@ class Database:
                 "updated_on": datetime.utcnow(),
             })
 
+        if identity_changed:
+            current_doc.update({
+                "title_english": metadata.get("title_english") or current_doc.get("title"),
+                "original_title": metadata.get("original_title") or "",
+            })
+            for field in ("release_year_end", "original_language"):
+                if field in current_doc or field in metadata:
+                    current_doc[field] = metadata.get(field)
+            if "origin_country" in current_doc or "origin_country" in metadata:
+                current_doc["origin_country"] = metadata.get("origin_country") or []
+
         identity_filters = []
         if new_imdb_id:
             identity_filters.append({"imdb_id": new_imdb_id})
@@ -2874,11 +2960,17 @@ class Database:
                     existing_other[field] = current_doc[field]
             existing_other["updated_on"] = datetime.utcnow()
 
+            if collection_name == "tv" and episode_refresher:
+                existing_other["seasons"] = await episode_refresher(existing_other)
+
             await collection.delete_one({"_id": source_id})
             await collection.replace_one({"_id": existing_other["_id"]}, existing_other)
 
             updated_doc = await collection.find_one({"_id": existing_other["_id"]})
             return convert_objectid_to_str(updated_doc) if updated_doc else None
+
+        if collection_name == "tv" and episode_refresher:
+            current_doc["seasons"] = await episode_refresher(current_doc)
         await collection.replace_one({"_id": source_id}, current_doc)
 
         updated_doc = await collection.find_one({"_id": source_id})

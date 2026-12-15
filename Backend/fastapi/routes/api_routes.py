@@ -52,6 +52,7 @@ from Backend.helper.metadata import (
     search_movie_candidates,
     search_tv_candidates,
 )
+from Backend.helper.metadata.episode_refresh import refresh_episode_metadata
 from Backend.helper.passwords import hash_password, verify_password
 from Backend.helper.pyro import get_readable_file_size, get_readable_time
 from Backend.helper.scan_manager import dbcheck_manager, duplicate_manager, scan_manager
@@ -1032,11 +1033,17 @@ async def apply_media_rescan_api(request: Request, tmdb_id: str | int, db_index:
     if not metadata:
         raise HTTPException(status_code=404, detail="Unable to fetch metadata for selected item.")
 
+    episode_refresher = None
+    if media_type == "tv":
+        async def episode_refresher(doc: dict) -> list:
+            return await refresh_episode_metadata(doc, doc.get("imdb_id"), metadata.get("tmdb_id"))
+
     updated_doc = await db.replace_media_metadata(
         media_type=media_type,
         tmdb_id=tmdb_id,
         db_index=db_index,
         metadata=metadata,
+        episode_refresher=episode_refresher,
     )
 
     if not updated_doc:

@@ -23,6 +23,8 @@ Compatibility notes (2026-08):
 from __future__ import annotations
 
 import base64
+import hmac
+import html
 from datetime import datetime, timezone
 from typing import List
 from urllib.parse import quote, unquote, urljoin
@@ -35,6 +37,7 @@ from Backend.fastapi.routes import stream_routes as sr
 from Backend.fastapi.security.tokens import verify_token
 from Backend.helper.encrypt import decode_string
 from Backend.helper.settings_manager import SettingsManager
+from Backend.helper.visibility import is_owner_token, token_can_view
 from Backend.helper.webdav_fs import VNode, fs, normalize_path
 from Backend.logger import LOGGER
 
@@ -70,7 +73,9 @@ def _basic_ok(request: Request) -> bool:
     try:
         decoded = base64.b64decode(header.split(" ", 1)[1]).decode("utf-8")
         u, _, p = decoded.partition(":")
-        return u == user and p == password
+        user_ok = hmac.compare_digest(u.encode("utf-8"), user.encode("utf-8"))
+        password_ok = hmac.compare_digest(p.encode("utf-8"), password.encode("utf-8"))
+        return user_ok and password_ok
     except Exception:
         return False
 
@@ -90,6 +95,21 @@ async def _require_webdav_auth(request: Request, token: str) -> dict:
     if token_data.get("subscription_expired") or token_data.get("limit_exceeded"):
         raise HTTPException(status_code=403, detail="Token expired or limit exceeded")
     return token_data
+
+
+def _can_view(node: VNode, token_data: dict) -> bool:
+    return token_can_view(node.visibility, node.allowed_tokens, token_data)
+
+
+async def _resolve_visible(vpath: str, token_data: dict) -> VNode:
+    node = await fs.resolve(vpath)
+    if node is None or not _can_view(node, token_data):
+        raise HTTPException(status_code=404, detail="Not found")
+    return node
+
+
+async def _visible_children(vpath: str, token_data: dict) -> List[VNode]:
+    return [c for c in await fs.list_dir(vpath) if _can_view(c, token_data)]
 
 
 # ---------------------------------------------------------------------------
@@ -253,16 +273,14 @@ async def webdav_options(token: str, path: str = ""):
 @router.api_route("/webdav/{token}", methods=["PROPFIND"])
 @router.api_route("/webdav/{token}/{path:path}", methods=["PROPFIND"])
 async def webdav_propfind(request: Request, token: str, path: str = ""):
-    await _require_webdav_auth(request, token)
+    token_data = await _require_webdav_auth(request, token)
     depth = request.headers.get("Depth", "1")
     vpath = normalize_path("/" + unquote(path or ""))
-    node = await fs.resolve(vpath)
-    if node is None:
-        raise HTTPException(status_code=404, detail="Not found")
+    node = await _resolve_visible(vpath, token_data)
 
     nodes: List[VNode] = [node]
     if node.is_dir and depth != "0":
-        nodes.extend(await fs.list_dir(vpath))
+        nodes.extend(await _visible_children(vpath, token_data))
 
     return Response(
         content=_multistatus_xml(request, token, nodes),
@@ -279,24 +297,24 @@ async def webdav_propfind(request: Request, token: str, path: str = ""):
 async def webdav_get(request: Request, token: str, path: str = ""):
     token_data = await _require_webdav_auth(request, token)
     vpath = normalize_path("/" + unquote(path or ""))
-    node = await fs.resolve(vpath)
-    if node is None:
-        raise HTTPException(status_code=404, detail="Not found")
+    node = await _resolve_visible(vpath, token_data)
 
     if node.is_dir:
-        children = await fs.list_dir(vpath)
+        children = await _visible_children(vpath, token_data)
         rows = []
         parent = normalize_path("/".join(vpath.rstrip("/").split("/")[:-1]) or "/")
         if vpath not in ("", "/"):
-            rows.append(f'<li><a href="{_href(request, token, parent, True)}">../</a></li>')
+            parent_href = html.escape(_href(request, token, parent, True), quote=True)
+            rows.append(f'<li><a href="{parent_href}">../</a></li>')
         for c in sorted(children, key=lambda n: (not n.is_dir, n.name.lower())):
-            href = _href(request, token, c.path, c.is_dir)
-            label = c.name + ("/" if c.is_dir else "")
+            href = html.escape(_href(request, token, c.path, c.is_dir), quote=True)
+            label = html.escape(c.name + ("/" if c.is_dir else ""))
             size = "" if c.is_dir else f" ({c.size} bytes)"
             rows.append(f'<li><a href="{href}">{label}</a>{size}</li>')
+        title = html.escape(vpath)
         body = (
-            f"<!DOCTYPE html><html><head><meta charset=utf-8><title>Index of {vpath}</title></head>"
-            f"<body><h1>Index of {vpath}</h1><ul>{''.join(rows)}</ul>"
+            f"<!DOCTYPE html><html><head><meta charset=utf-8><title>Index of {title}</title></head>"
+            f"<body><h1>Index of {title}</h1><ul>{''.join(rows)}</ul>"
             f"<p><em>Telegram-Stremio WebDAV</em></p></body></html>"
         ).encode("utf-8")
         return Response(content=body, media_type="text/html; charset=utf-8")
@@ -340,7 +358,9 @@ async def webdav_readonly(token: str, path: str = ""):
 
 @router.post("/webdav/{token}/refresh")
 async def webdav_refresh(request: Request, token: str):
-    await _require_webdav_auth(request, token)
-    fs.invalidate()
-    await fs.ensure_tree()
-    return {"status": "ok", "message": "WebDAV filesystem cache refreshed"}
+    token_data = await _require_webdav_auth(request, token)
+    if not is_owner_token(token_data):
+        raise HTTPException(status_code=403, detail="Only the owner can refresh the WebDAV cache")
+    refreshed = await fs.refresh()
+    message = "WebDAV filesystem cache refreshed" if refreshed else "WebDAV filesystem cache was refreshed recently"
+    return {"status": "ok", "refreshed": refreshed, "built_at": fs.built_at, "message": message}

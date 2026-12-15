@@ -1,6 +1,7 @@
-from asyncio import create_task, gather
+from asyncio import create_task, gather, sleep
 
 from pyrogram import Client
+from pyrogram.errors import FloodWait, InternalServerError
 
 from Backend.config import Telegram
 from Backend.fastapi.routes.stream_routes import _streamer_by_client
@@ -19,33 +20,70 @@ class TokenParser:
         return {i + 1: tok.strip() for i, tok in enumerate(tokens) if tok and tok.strip()}
 
 
+START_RETRY_DELAY = 3.0
+MAX_FLOOD_WAIT = 60
+
+
+def _retry_delay(error: Exception):
+    if isinstance(error, FloodWait):
+        wait = int(getattr(error, "value", 0) or 0)
+        return wait + 1 if wait <= MAX_FLOOD_WAIT else None
+    if isinstance(error, (InternalServerError, OSError, TimeoutError)):
+        return START_RETRY_DELAY
+    return None
+
+
+async def _connect_client(client_id: int, token: str) -> Client:
+    return await Client(
+        name=str(client_id),
+        api_id=Telegram.API_ID,
+        api_hash=Telegram.API_HASH,
+        bot_token=token,
+        sleep_threshold=100,
+        no_updates=True,
+        in_memory=True
+    ).start()
+
+
 #----- Start a single bot client and register its DC/workload
 async def start_client(client_id: int, token: str):
-    try:
-        LOGGER.info(f"Starting - Bot Client {client_id}")
-        client = await Client(
-            name=str(client_id),
-            api_id=Telegram.API_ID,
-            api_hash=Telegram.API_HASH,
-            bot_token=token,
-            sleep_threshold=100,
-            no_updates=True,
-            in_memory=True
-        ).start()
-
+    LOGGER.info(f"Starting - Bot Client {client_id}")
+    client = None
+    for attempt in range(2):
         try:
-            client_dc = await client.storage.dc_id()
-            client_dc_map[client_id] = client_dc
-            LOGGER.info(f"Client {client_id} connected to DC {client_dc}")
+            client = await _connect_client(client_id, token)
+            break
         except Exception as e:
-            LOGGER.warning(f"Could not get DC for Client {client_id}: {e}")
-            client_dc_map[client_id] = None
+            delay = _retry_delay(e) if attempt == 0 else None
+            if delay is None:
+                LOGGER.error(f"Failed to start Client - {client_id} Error: {e}", exc_info=True)
+                return None
+            LOGGER.warning(f"Client {client_id} failed to start ({e}); retrying in {delay:g}s")
+        await sleep(delay)
 
-        work_loads[client_id] = 0
-        return client_id, client
+    try:
+        client_dc = await client.storage.dc_id()
+        client_dc_map[client_id] = client_dc
+        LOGGER.info(f"Client {client_id} connected to DC {client_dc}")
     except Exception as e:
-        LOGGER.error(f"Failed to start Client - {client_id} Error: {e}", exc_info=True)
-        return None
+        LOGGER.warning(f"Could not get DC for Client {client_id}: {e}")
+        client_dc_map[client_id] = None
+
+    work_loads[client_id] = 0
+    return client_id, client
+
+
+def _started_clients(results) -> dict:
+    return {r[0]: r[1] for r in results if r and r[1]}
+
+
+def _log_failed(requested, started: dict) -> None:
+    failed = sorted(cid for cid in requested if cid not in started)
+    if failed:
+        LOGGER.warning(
+            f"{len(failed)} Bot Client(s) failed to start and were skipped: "
+            f"{', '.join(str(cid) for cid in failed)}"
+        )
 
 
 #----- Stop a client and purge all of its registry entries
@@ -84,7 +122,8 @@ async def initialize_clients() -> None:
     tasks = [create_task(start_client(i, token)) for i, token in all_tokens.items()]
     results = await gather(*tasks)
 
-    started = {client_id: client for client_id, client in results if client}
+    started = _started_clients(results)
+    _log_failed(all_tokens, started)
     multi_clients.update(started)
     for client_id, token in all_tokens.items():
         if client_id in started:
@@ -108,11 +147,13 @@ async def reload_multi_token_clients() -> dict:
         await stop_client(cid)
 
     to_start = {cid: tok for cid, tok in new_tokens.items() if cid not in old_ids or client_tokens.get(cid) != tok}
+    started = {}
 
     if to_start:
         tasks = [create_task(start_client(cid, tok)) for cid, tok in to_start.items()]
         results = await gather(*tasks)
-        started = {cid: client for cid, client in results if client}
+        started = _started_clients(results)
+        _log_failed(to_start, started)
         multi_clients.update(started)
         for cid, tok in to_start.items():
             if cid in started:
@@ -120,10 +161,11 @@ async def reload_multi_token_clients() -> dict:
 
     LOGGER.info(
         f"Multi-token reload complete — {len(to_stop)} stopped, "
-        f"{len(to_start)} (re)started, {len(multi_clients)} total clients active."
+        f"{len(started)} of {len(to_start)} (re)started, {len(multi_clients)} total clients active."
     )
     return {
         "stopped": len(to_stop),
-        "started": len(to_start),
+        "started": len(started),
+        "failed": len(to_start) - len(started),
         "total_clients": len(multi_clients),
     }

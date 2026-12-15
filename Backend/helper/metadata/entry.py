@@ -26,6 +26,7 @@ from Backend.helper.metadata.parse import (
     is_absolute_episode,
     is_multipart_video,
     parse_media_name,
+    quality_from_dimensions,
 )
 from Backend.helper.metadata.providers import cinemeta, tmdb
 from Backend.helper.metadata.resolvers import (
@@ -66,6 +67,8 @@ async def metadata(
     msg_id,
     override_id: str = None,
     season_hint: int = None,
+    video_height: int | None = None,
+    video_width: int | None = None,
 ) -> dict | None:
     if is_multipart_video(filename):
         LOGGER.info(f"Skipping {filename}: split video file not meant to be combined in Stremio")
@@ -113,44 +116,28 @@ async def metadata(
         combined = {"season": season, "start": None, "end": None}
         episode = 1
 
-    # Absolute / orphan episode (e.g. "One Piece 1223 720.mkv",
-    # "Naruto Shippuden - 016 480p ...", "[Judas] One Piece - 1172.mkv")
-    absolute = False
-    if episode is None and not season:
-        abs_ep = extract_absolute_episode(filename, parsed)
-        if abs_ep is not None:
-            episode = abs_ep
-            absolute = True
-            parsed["episode"] = abs_ep
-    elif is_absolute_episode(parsed, filename):
-        absolute = True
-        if episode is None:
-            episode = extract_absolute_episode(filename, parsed)
+    anime_channel = _is_anime_channel(channel)
 
-    # On anime channels, recover absolute from the raw filename when
-    # PTN/GuessIt treated a numbered release as a movie (no season/episode).
-    anime_channel_early = _is_anime_channel(channel)
-    if (
-        anime_channel_early
-        and not season
-        and not absolute
-        and episode is None
-    ):
-        abs_ep = extract_absolute_episode(filename, parsed)
-        if abs_ep is not None:
-            episode = abs_ep
+    absolute = False
+    if anime_channel:
+        if episode is None and not season:
+            abs_ep = extract_absolute_episode(filename, parsed)
+            if abs_ep is not None:
+                episode = abs_ep
+                absolute = True
+                parsed["episode"] = abs_ep
+        elif is_absolute_episode(parsed, filename):
             absolute = True
-            parsed["episode"] = abs_ep
+            if episode is None:
+                episode = extract_absolute_episode(filename, parsed)
 
     if not quality:
-        LOGGER.warning(f"Skipping {filename}: No resolution (parsed={parsed})")
-        return None
+        quality = quality_from_dimensions(video_height, video_width) or "HD"
+        LOGGER.info(f"No resolution in {filename}; using quality {quality}")
     if not title:
         LOGGER.info(f"No title parsed from: {filename} (parsed={parsed})")
         return None
 
-    # Strip absolute episode / release-group noise from the search title so
-    # "One Piece - 1172" does not match "One Piece Egghead Arc Recap".
     if absolute and episode is not None:
         title = clean_anime_search_title(title, int(episode))
     else:
@@ -171,8 +158,6 @@ async def metadata(
         base = filename.rsplit(".", 1)[0]
         group_key = f"{channel}:{quality}:{_normalize(base)}.zip"
         part_number = 1
-
-    anime_channel = _is_anime_channel(channel)
 
     try:
         # TV path: classic SxxExx, or absolute/orphan episode on anime channels

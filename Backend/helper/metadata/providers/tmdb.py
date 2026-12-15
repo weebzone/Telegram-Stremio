@@ -224,6 +224,42 @@ async def episode_details(tv_id, season, episode):
     return await cached_call(EPISODE_CACHE, key, "tmdb_ep", _produce)
 
 
+def _air_date_str(air_date) -> str:
+    if not air_date:
+        return ""
+    if hasattr(air_date, "strftime"):
+        return air_date.strftime("%Y-%m-%dT05:00:00.000Z")
+    return str(air_date)
+
+
+async def season_episode_map(tv_id, season) -> dict:
+    async with API_SEMAPHORE:
+        det = await get_tmdb_client().season(tv_id, season).details()
+    episodes = {}
+    for ep in (getattr(det, "episodes", None) or []):
+        number = getattr(ep, "episode_number", None)
+        if number is None:
+            continue
+        episodes[int(number)] = {
+            "title": getattr(ep, "name", "") or "",
+            "image": format_tmdb_image(getattr(ep, "still_path", None), "original"),
+            "plot": getattr(ep, "overview", "") or "",
+            "released": _air_date_str(getattr(ep, "air_date", None)),
+        }
+    return episodes
+
+
+async def cached_season_episodes(tv_id, season) -> dict:
+    async def _produce():
+        return await season_episode_map(tv_id, season)
+
+    try:
+        return await cached_call(EPISODE_CACHE, ("season", tv_id, season), "tmdb_season", _produce)
+    except Exception as e:
+        LOGGER.warning(f"TMDb season fetch failed for tv={tv_id} season={season}: {e}")
+        return {}
+
+
 async def external_imdb_id(media_type: str, tmdb_id) -> str | None:
     try:
         det = await details(media_type, tmdb_id)

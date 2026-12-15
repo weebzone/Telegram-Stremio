@@ -20,6 +20,7 @@ Layout (stable paths):
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from dataclasses import dataclass, field
@@ -128,42 +129,130 @@ class VNode:
     season_number: Optional[int] = None
     episode_number: Optional[int] = None
     children: Dict[str, "VNode"] = field(default_factory=dict)
+    visibility: str = "public"
+    allowed_tokens: List[str] = field(default_factory=list)
+
+
+def apply_visibility(node: VNode, visibility: str, allowed_tokens: List[str]) -> None:
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        current.visibility = visibility
+        current.allowed_tokens = allowed_tokens
+        stack.extend(current.children.values())
+
+
+def doc_visibility(doc: Dict[str, Any]) -> Tuple[str, List[str]]:
+    return doc.get("visibility") or "public", list(doc.get("allowed_tokens") or [])
+
+
+_MOVIE_PROJECTION = {
+    "_id": 1,
+    "tmdb_id": 1,
+    "imdb_id": 1,
+    "db_index": 1,
+    "title": 1,
+    "title_english": 1,
+    "original_title": 1,
+    "release_year": 1,
+    "description": 1,
+    "rating": 1,
+    "genres": 1,
+    "cast": 1,
+    "runtime": 1,
+    "poster": 1,
+    "backdrop": 1,
+    "production_countries": 1,
+    "origin_country": 1,
+    "original_language": 1,
+    "telegram": 1,
+    "visibility": 1,
+    "allowed_tokens": 1,
+}
+
+_TV_PROJECTION = {
+    **{k: v for k, v in _MOVIE_PROJECTION.items() if k != "telegram"},
+    "release_year_end": 1,
+    "seasons": 1,
+}
 
 
 class WebDAVFilesystem:
     """
     Builds and caches a virtual tree from all storage databases.
-    Cache TTL defaults to 5 minutes.
+    Expired trees are served while a background rebuild runs; invalidate() forces a blocking rebuild.
     """
 
-    def __init__(self, cache_ttl: int = 300):
+    def __init__(self, cache_ttl: int = 900, refresh_interval: float = 10.0):
         self.cache_ttl = cache_ttl
+        self.refresh_interval = refresh_interval
         self._root: Optional[VNode] = None
         self._built_at: float = 0.0
-        self._building = False
+        self._generation = 0
+        self._last_refresh: float = 0.0
+        self._lock: Optional[asyncio.Lock] = None
+        self._bg_task: Optional[asyncio.Task] = None
+
+    @property
+    def built_at(self) -> float:
+        return self._built_at
 
     def invalidate(self) -> None:
-        self._built_at = 0.0
+        self._generation += 1
         self._root = None
+        self._built_at = 0.0
+
+    def mark_stale(self, max_delay: float = 30.0) -> None:
+        if self._root is None:
+            return
+        self._built_at = min(self._built_at, time.time() - self.cache_ttl + max_delay)
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    def _is_fresh(self) -> bool:
+        return self._root is not None and (time.time() - self._built_at) < self.cache_ttl
 
     async def ensure_tree(self) -> VNode:
-        now = time.time()
-        if self._root is not None and (now - self._built_at) < self.cache_ttl:
-            return self._root
-        if self._building:
-            # another coroutine is building; wait briefly for it
-            for _ in range(50):
-                await _async_sleep(0.1)
-                if self._root is not None and (time.time() - self._built_at) < self.cache_ttl:
-                    return self._root
-        self._building = True
-        try:
-            root = await self._build_tree()
-            self._root = root
-            self._built_at = time.time()
+        root = self._root
+        if root is not None:
+            if not self._is_fresh():
+                self._schedule_background_rebuild()
             return root
-        finally:
-            self._building = False
+        return await self._rebuild(blocking=True)
+
+    async def refresh(self) -> bool:
+        now = time.time()
+        if self._root is not None and (now - self._last_refresh) < self.refresh_interval:
+            return False
+        self._last_refresh = now
+        self.invalidate()
+        await self.ensure_tree()
+        return True
+
+    def _schedule_background_rebuild(self) -> None:
+        if self._bg_task is not None and not self._bg_task.done():
+            return
+        self._bg_task = asyncio.get_running_loop().create_task(self._background_rebuild())
+
+    async def _background_rebuild(self) -> None:
+        try:
+            await self._rebuild(blocking=False)
+        except Exception as e:
+            LOGGER.warning("[WebDAV] background rebuild failed: %s", e)
+
+    async def _rebuild(self, blocking: bool) -> VNode:
+        async with self._get_lock():
+            if self._root is not None and (blocking or self._is_fresh()):
+                return self._root
+            generation = self._generation
+            root = await self._build_tree()
+            if generation == self._generation:
+                self._root = root
+                self._built_at = time.time()
+            return root
 
     async def resolve(self, path: str) -> Optional[VNode]:
         root = await self.ensure_tree()
@@ -216,7 +305,7 @@ class WebDAVFilesystem:
 
             #----- Movies
             try:
-                cursor = storage["movie"].find({})
+                cursor = storage["movie"].find({}, _MOVIE_PROJECTION)
                 async for doc in cursor:
                     doc = _oid_str(doc)
                     doc.setdefault("db_index", db_index)
@@ -257,13 +346,14 @@ class WebDAVFilesystem:
                             fnode.children[video_node.name] = video_node
                     if not qualities and q is None:
                         pass
+                    apply_visibility(fnode, *doc_visibility(doc))
                     movie_count += 1
             except Exception as e:
                 LOGGER.warning("[WebDAV] movie scan failed on %s: %s", db_key, e)
 
             #----- TV Shows
             try:
-                cursor = storage["tv"].find({})
+                cursor = storage["tv"].find({}, _TV_PROJECTION)
                 async for doc in cursor:
                     doc = _oid_str(doc)
                     doc.setdefault("db_index", db_index)
@@ -352,6 +442,7 @@ class WebDAVFilesystem:
                                 season_number=sn,
                                 episode_number=en,
                             )
+                    apply_visibility(snode, *doc_visibility(doc))
                     show_count += 1
             except Exception as e:
                 LOGGER.warning("[WebDAV] tv scan failed on %s: %s", db_key, e)
@@ -454,10 +545,5 @@ def _oid_str(doc: dict) -> dict:
     return out
 
 
-async def _async_sleep(sec: float) -> None:
-    import asyncio
-    await asyncio.sleep(sec)
-
-
 # singleton used by routes
-fs = WebDAVFilesystem(cache_ttl=300)
+fs = WebDAVFilesystem(cache_ttl=900)

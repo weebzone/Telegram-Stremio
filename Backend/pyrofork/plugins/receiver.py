@@ -59,6 +59,14 @@ def _extract_fields(message: Message):
     return file, title, message.id, file.file_size, get_readable_file_size(file.file_size), channel
 
 
+def _video_dimensions(message: Message) -> dict:
+    video = getattr(message, "video", None)
+    return {
+        "video_height": getattr(video, "height", None) if video else None,
+        "video_width": getattr(video, "width", None) if video else None,
+    }
+
+
 #----- Strip URLs/part suffix from a title and ensure a video extension
 def _finalize_title(title: str, metadata_info: dict) -> str:
     return finalize_media_name(title, bool(metadata_info.get('group_key')))
@@ -240,7 +248,7 @@ async def file_receive_handler(client: Client, message: Message):
 
         _, title, msg_id, raw_size, size, channel = _extract_fields(message)
 
-        metadata_info = await metadata(clean_filename(title), int(channel), msg_id, override_id=override_id or extract_default_id(caption_with_links(message)), season_hint=season_hint)
+        metadata_info = await metadata(clean_filename(title), int(channel), msg_id, override_id=override_id or extract_default_id(caption_with_links(message)), season_hint=season_hint, **_video_dimensions(message))
         if metadata_info is None:
             LOGGER.warning(f"Metadata failed for file: {title} (ID: {msg_id})")
             await route_to_skip_channel(client, message)
@@ -294,7 +302,7 @@ async def file_edited_handler(client: Client, message: Message):
             return
 
         LOGGER.info(f"Detected override ID '{override_id}' in edited message {msg_id}")
-        metadata_info = await metadata(clean_filename(title), int(channel), msg_id, override_id=override_id)
+        metadata_info = await metadata(clean_filename(title), int(channel), msg_id, override_id=override_id, **_video_dimensions(message))
         if metadata_info is None:
             LOGGER.warning(f"Metadata failed for edited file: {title} (ID: {msg_id})")
             return
