@@ -1752,7 +1752,8 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
         kitsu_id=kitsu_id,
         tmdb_id=tmdb_id,
         media_type=media_type,
-        projection={"telegram": 0, "seasons.episodes.telegram": 0}
+        #----- Keep only episode quality ids (needed to replace dead tmpfiles thumbs with /thumb)
+        projection={"telegram": 0, **{f"seasons.episodes.telegram.{k}": 0 for k in ("name", "ptn", "parts", "group_key", "quality", "size")}}
     )
     if not media:
         fallback_meta = await _cached_external_meta(id, parsed, media_type)
