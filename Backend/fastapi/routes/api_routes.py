@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import asyncio
 import json
 import os
@@ -200,6 +201,8 @@ async def delete_media_api(
             return {"message": "Media deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Media not found")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -261,6 +264,8 @@ async def update_media_api(
         else:
             raise HTTPException(status_code=404, detail="Media not found or no changes made")
             
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -276,6 +281,8 @@ async def get_media_details_api(
             return result
         else:
             raise HTTPException(status_code=404, detail="Media not found")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -287,6 +294,8 @@ async def delete_movie_quality_api(tmdb_id: str | int, db_index: int, id: str):
             return {"message": "Quality deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Quality not found")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -300,6 +309,8 @@ async def delete_tv_quality_api(
             return {"message": "deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Quality not found")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -313,6 +324,8 @@ async def delete_tv_episode_api(
             return {"message": "Episode deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Episode not found")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -324,6 +337,8 @@ async def delete_tv_season_api(tmdb_id: str | int, db_index: int, season: int):
             return {"message": "Season deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Season not found")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -2499,14 +2514,25 @@ async def health_report_api(force: bool = False) -> dict:
 
 
 #----- Tail of the log file for the web viewer (was /log)
+#----- Last n lines, reading at most the final 1 MB instead of the whole file
+def _tail_lines(path: str, n: int, max_bytes: int = 1024 * 1024) -> str:
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - max_bytes))
+        data = f.read()
+    lines = data.decode("utf-8", errors="replace").splitlines(keepends=True)
+    if size > max_bytes and lines:
+        lines = lines[1:]  # first line is probably cut
+    return "".join(lines[-n:])
+
+
 async def get_logs_api(lines: int = 300) -> dict:
     path = os.path.abspath(LOG_FILE)
     if not os.path.exists(path):
         return {"status": "error", "message": "Log file not found.", "log": ""}
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            tail = f.readlines()[-max(1, min(lines, 2000)):]
-        return {"status": "success", "log": "".join(tail)}
+        return {"status": "success", "log": _tail_lines(path, max(1, min(lines, 2000)))}
     except Exception as e:
         return {"status": "error", "message": str(e), "log": ""}
 
@@ -2517,6 +2543,24 @@ async def download_logs_api():
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="Log file not found.")
     return FileResponse(path, filename="log.txt", media_type="text/plain")
+
+
+#----- Best effort before exec: close Telegram sessions cleanly (session storage saved) and flush logs
+async def _stop_clients_before_exec(timeout: float = 10.0) -> None:
+    clients, seen = [], set()
+    for c in (StreamBot, botmod.Userbot, *multi_clients.values()):
+        if c is not None and id(c) not in seen and getattr(c, "is_connected", False):
+            seen.add(id(c))
+            clients.append(c)
+    try:
+        await asyncio.wait_for(asyncio.gather(*(c.stop() for c in clients), return_exceptions=True), timeout)
+    except Exception as e:
+        LOGGER.warning(f"Restart: client stop incomplete: {e}")
+    for handler in logging.getLogger().handlers:
+        try:
+            handler.flush()
+        except Exception:
+            pass
 
 
 #----- Run the updater then re-exec the app; runs after the HTTP response is flushed
@@ -2534,6 +2578,7 @@ async def _perform_restart(delay: float = 1.0) -> None:
         LOGGER.error("Restart aborted: uv not found in PATH.")
         return
     LOGGER.info("Web-triggered restart: re-executing app...")
+    await _stop_clients_before_exec()
     os.execl(uv_path, uv_path, "run", "-m", "Backend")
 
 

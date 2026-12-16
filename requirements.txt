@@ -14,3 +14,9 @@ uvicorn
 uv
 uvloop
 httptools
+aiohttp
+itsdangerous
+jinja2
+python-multipart
+requests
+zstandard

@@ -1817,8 +1817,6 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
             episodes = season.get("episodes") or []
             for episode in sorted(episodes, key=_enum):
                 e_num = _enum(episode)
-                if not episodes:
-                    continue
                 abs_ep = episode.get("absolute_episode")
                 if parsed["is_kitsu"] and kitsu_id is not None:
                     if abs_ep is not None:
@@ -1857,17 +1855,36 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
 @router.get("/{token}/subtitles/{media_type}/{id}/{extra:path}.json")
 @router.get("/{token}/subtitles/{media_type}/{id}.json")
 async def get_subtitles(token: str, media_type: str, id: str, extra: Optional[str] = None, token_data: dict = Depends(verify_token)):
-    try:
-        parts = id.split(":")
-        imdb_id = parts[0]
-        season = int(parts[1]) if len(parts) > 1 else None
-        episode = int(parts[2]) if len(parts) > 2 else None
-    except (ValueError, IndexError):
+    parsed = _parse_stremio_id(id)
+    imdb_id = parsed["imdb_id"]
+    kitsu_id = parsed["kitsu_id"]
+    tmdb_id = parsed["tmdb_id"]
+    season, episode = parsed["season_num"], parsed["episode_num"]
+    if not imdb_id and kitsu_id is None and tmdb_id is None:
         return {"subtitles": []}
 
     #----- Same visibility rule as streams/meta: hidden titles keep their subtitles hidden
-    if not await _title_allowed(imdb_id=imdb_id, token_data=token_data, media_type=media_type):
+    if not await _title_allowed(imdb_id=imdb_id, token_data=token_data, kitsu_id=kitsu_id, tmdb_id=tmdb_id, media_type=media_type):
         return {"subtitles": []}
+
+    #----- Subtitles are stored by imdb_id: resolve kitsu:/tmdb: ids (and absolute episodes) through the library doc
+    if not imdb_id:
+        is_episode = media_type == "series" and episode is not None
+        doc = await db.get_media_details(
+            kitsu_id=kitsu_id,
+            tmdb_id=tmdb_id,
+            media_type=media_type,
+            season_number=season if is_episode else None,
+            episode_number=episode if is_episode else None,
+            absolute_episode=parsed["absolute_episode"] if is_episode else None,
+            projection=None if is_episode else {"imdb_id": 1},
+        )
+        imdb_id = (doc or {}).get("imdb_id")
+        if not imdb_id:
+            return {"subtitles": []}
+        if is_episode:
+            season = doc.get("season_number", season)
+            episode = doc.get("episode_number", episode)
 
     db_media_type = "tv" if media_type == "series" else "movie"
     subs = await get_subtitles_for(imdb_id, db_media_type, season, episode)

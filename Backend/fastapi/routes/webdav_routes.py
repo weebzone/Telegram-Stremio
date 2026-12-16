@@ -23,6 +23,7 @@ Compatibility notes (2026-08):
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import html
 from datetime import datetime, timezone
@@ -128,11 +129,23 @@ def _href(request: Request, token: str, path: str, is_dir: bool) -> str:
     if is_dir and not rel.endswith("/"):
         rel += "/"
 
-    # Prefer configured public BASE_URL, otherwise use the request itself
-    base = (getattr(Telegram, "BASE_URL", None) or "").rstrip("/")
+    #----- Prefer the panel base_url, then env BASE_URL, otherwise the request itself
+    try:
+        base = SettingsManager.current().base_url
+    except Exception:
+        base = ""
+    if not base:
+        base = (getattr(Telegram, "BASE_URL", None) or "").rstrip("/")
     if not base:
         base = str(request.base_url).rstrip("/")
     return urljoin(base + "/", rel.lstrip("/"))
+
+
+#----- stable across restarts/rebuilds (Python hash() is randomised per process); changes only with the content
+def _etag(node: VNode) -> str:
+    body = hashlib.md5(node.nfo_body).hexdigest() if node.nfo_body is not None else ""
+    key = f"{node.path}|{node.size}|{node.stream_id or ''}|{body}"
+    return f'"{hashlib.md5(key.encode("utf-8")).hexdigest()[:16]}"'
 
 
 def _http_date(ts: float) -> str:
@@ -153,9 +166,7 @@ def _prop_response(request: Request, token: str, node: VNode) -> Element:
 
     SubElement(prop, f"{{{DAV_NS}}}displayname").text = node.name or "root"
     SubElement(prop, f"{{{DAV_NS}}}getlastmodified").text = _http_date(node.mtime)
-    SubElement(prop, f"{{{DAV_NS}}}getetag").text = (
-        f'"{hash((node.path, node.size, int(node.mtime))) & 0xFFFFFFFF:x}"'
-    )
+    SubElement(prop, f"{{{DAV_NS}}}getetag").text = _etag(node)
     SubElement(prop, f"{{{DAV_NS}}}creationdate").text = _iso_date(node.mtime)
 
     if node.is_dir:

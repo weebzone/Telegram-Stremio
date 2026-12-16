@@ -1,5 +1,6 @@
 #----- AIOStreams-compatible stream formatter: same template syntax, fields and presets
 import base64
+import functools
 import json
 import math
 import random
@@ -1528,7 +1529,13 @@ def _as_list(v):
     return [int(x) for x in (v if isinstance(v, list) else [v]) if str(x).isdigit()]
 
 
+#----- Same filename is parsed 2–3× per stream request (~70 regexes + PTN): cache it, hand out copies
 def parse_filename(filename):
+    return {k: list(v) if isinstance(v, list) else v for k, v in _parse_filename_cached(filename).items()}
+
+
+@functools.lru_cache(maxsize=4096)
+def _parse_filename_cached(filename):
     try:
         p = PTN.parse(filename) or {}
     except Exception:
@@ -1613,10 +1620,39 @@ def build_parse_value(filename, size_bytes, *, addon_name="Telegram", is_split=F
         "service": {"id": None, "shortName": None, "name": None, "cached": None},
         "addon": {"name": addon_name, "presetId": "telegram", "manifestUrl": None},
     }
-    dump = {k: v for k, v in pv.items()}
-    pv["debug"] = {"json": json.dumps(dump, ensure_ascii=False, default=str),
-                   "jsonf": json.dumps(dump, ensure_ascii=False, default=str, indent=2)}
+    pv["debug"] = _LazyDebug(pv)
     return pv
+
+
+#----- {debug.json}/{debug.jsonf} are rare in templates: dump the value tree only when one is read
+class _LazyDebug(dict):
+    def __init__(self, pv):
+        super().__init__(json=None, jsonf=None)
+        self._pv = pv
+
+    def _fill(self):
+        if self._pv is None:
+            return
+        dump = {k: v for k, v in self._pv.items() if k != "debug"}
+        self._pv = None
+        dict.update(self, json=json.dumps(dump, ensure_ascii=False, default=str),
+                    jsonf=json.dumps(dump, ensure_ascii=False, default=str, indent=2))
+
+    def __getitem__(self, key):
+        self._fill()
+        return dict.__getitem__(self, key)
+
+    def get(self, key, default=None):
+        self._fill()
+        return dict.get(self, key, default)
+
+    def items(self):
+        self._fill()
+        return dict.items(self)
+
+    def values(self):
+        self._fill()
+        return dict.values(self)
 
 
 #----- Render name/description for the active formatter; None means use the built-in format

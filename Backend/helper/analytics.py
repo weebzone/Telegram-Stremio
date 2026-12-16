@@ -1,3 +1,4 @@
+import ipaddress
 import time
 from datetime import datetime, timedelta
 
@@ -112,8 +113,18 @@ def parse_device(user_agent: str) -> str:
     return ""
 
 
+#----- Private/loopback/link-local/reserved or unparsable addresses never go to ip-api
+def _is_local_ip(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address((ip or "").strip())
+    except ValueError:
+        return True
+    return addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_unspecified
+
+
+#----- Geo lookup via ip-api.com (free tier is http-only; https needs the paid key)
 async def lookup_ip(ip: str) -> dict:
-    if not ip or ip.startswith(("127.", "10.", "192.168.", "172.")) or ip in ("::1", "localhost"):
+    if _is_local_ip(ip):
         return {"country": "Local", "country_code": "", "city": "", "isp": "", "proxy": False}
     now = time.time()
     cached = _IP_CACHE.get(ip)

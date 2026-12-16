@@ -286,7 +286,17 @@ async def remove_subtitle(channel, msg_id) -> bool:
     return result.deleted_count > 0
 
 
-#----- Shape stored subtitles into Stremio subtitle objects
+#----- ISO 639-2 code for a stored subtitle (old docs may hold "en" or only a label); unknown → "und"
+def _iso_code(sub: dict) -> str:
+    for value in (sub.get("lang_code"), sub.get("lang_label")):
+        hit = _LANG_BY_TOKEN.get(str(value or "").strip().lower())
+        if hit:
+            return hit[0]
+    return "und"
+
+
+#----- Shape stored subtitles into Stremio subtitle objects ({id, url, lang}; lang = ISO 639-2 so
+#----- Stremio's preferred-language pick works; the readable "English (2)" label goes in `label`)
 def stremio_subtitle_entries(subs: list, token: str, base_url: str) -> list:
     lang_counts = {}
     for sub in subs:
@@ -300,12 +310,13 @@ def stremio_subtitle_entries(subs: list, token: str, base_url: str) -> list:
         base_label = sub.get("lang_label") or sub.get("lang_code") or "Unknown"
         if lang_counts.get(base_label, 0) > 1:
             seen[base_label] = seen.get(base_label, 0) + 1
-            lang = f"{base_label} ({seen[base_label]})"
+            label = f"{base_label} ({seen[base_label]})"
         else:
-            lang = base_label
+            label = base_label
         entries.append({
             "id": f"tg-{sub.get('msg_id')}",
             "url": f"{base_url}/sub/{token}/{sub.get('encoded')}/subtitle{ext}",
-            "lang": lang,
+            "lang": _iso_code(sub),
+            "label": label,
         })
     return entries

@@ -228,6 +228,7 @@ async def admin_review(client: Client, callback_query: CallbackQuery):
     admin_messages = user_pre["pending_payment"].get("admin_messages", [])
     duration = user_pre["pending_payment"].get("duration", "?")
     price = user_pre["pending_payment"].get("price", "?")
+    currency = user_pre["pending_payment"].get("currency", "INR")
 
     if action == "approve":
         user_data = await db.approve_payment(target_user_id)
@@ -264,7 +265,7 @@ async def admin_review(client: Client, callback_query: CallbackQuery):
         await client.send_message(target_user_id, success_text)
 
         mention, username_str = await _resolve_target_info(client, target_user_id)
-        info_text = _plan_info_text(mention, username_str, target_user_id, duration, price)
+        info_text = _plan_info_text(mention, username_str, target_user_id, duration, price, currency)
         await _apply_admin_captions(client, callback_query, admin_messages, f"✅ <b>Approved by {admin_name}</b>\n\n{info_text}")
 
     elif action == "reject":
@@ -276,7 +277,7 @@ async def admin_review(client: Client, callback_query: CallbackQuery):
             "❌ <b>Payment Rejected</b>\n\nYour recent payment submission was rejected by the admin. Please contact the admin or try submitting again."
         )
         mention, username_str = await _resolve_target_info(client, target_user_id)
-        info_text = _plan_info_text(mention, username_str, target_user_id, duration, price)
+        info_text = _plan_info_text(mention, username_str, target_user_id, duration, price, currency)
         await _apply_admin_captions(client, callback_query, admin_messages, f"❌ <b>Rejected by {admin_name}</b>\n\n{info_text}")
 
 

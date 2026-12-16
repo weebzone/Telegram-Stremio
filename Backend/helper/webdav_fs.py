@@ -21,6 +21,7 @@ Layout (stable paths):
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -307,47 +308,12 @@ class WebDAVFilesystem:
             try:
                 cursor = storage["movie"].find({}, _MOVIE_PROJECTION)
                 async for doc in cursor:
-                    doc = _oid_str(doc)
-                    doc.setdefault("db_index", db_index)
-                    folder = movie_folder_name(doc)
-                    # avoid collisions
-                    base_folder = folder
-                    n = 2
-                    while folder in movies_dir.children:
-                        folder = f"{base_folder} [{n}]"
-                        n += 1
-                    folder_path = f"/Movies/{folder}"
-                    fnode = VNode(path=folder_path, name=folder, is_dir=True,
-                                  media_type="movie", tmdb_id=doc.get("tmdb_id"), db_index=db_index)
-                    movies_dir.children[folder] = fnode
-
-                    # NFO
-                    nfo_name = f"{folder}.nfo"
-                    nfo_bytes = movie_nfo(doc).encode("utf-8")
-                    fnode.children[nfo_name] = VNode(
-                        path=f"{folder_path}/{nfo_name}",
-                        name=nfo_name,
-                        is_dir=False,
-                        size=len(nfo_bytes),
-                        content_type="text/xml; charset=utf-8",
-                        kind="movie_nfo",
-                        nfo_body=nfo_bytes,
-                        media_type="movie",
-                        tmdb_id=doc.get("tmdb_id"),
-                        db_index=db_index,
-                    )
-
-                    qualities = doc.get("telegram") or []
-                    q = pick_best_quality(qualities)
-                    # also expose every quality as separate file
-                    for qual in qualities:
-                        video_node = self._movie_video_node(folder_path, folder, doc, qual)
-                        if video_node and video_node.name not in fnode.children:
-                            fnode.children[video_node.name] = video_node
-                    if not qualities and q is None:
-                        pass
-                    apply_visibility(fnode, *doc_visibility(doc))
-                    movie_count += 1
+                    #----- one malformed doc must not hide the rest of this DB
+                    try:
+                        if self._add_movie(movies_dir, doc, db_index):
+                            movie_count += 1
+                    except Exception as e:
+                        LOGGER.warning("[WebDAV] skipped movie %s on %s: %s", doc.get("tmdb_id"), db_key, e)
             except Exception as e:
                 LOGGER.warning("[WebDAV] movie scan failed on %s: %s", db_key, e)
 
@@ -355,100 +321,160 @@ class WebDAVFilesystem:
             try:
                 cursor = storage["tv"].find({}, _TV_PROJECTION)
                 async for doc in cursor:
-                    doc = _oid_str(doc)
-                    doc.setdefault("db_index", db_index)
-                    folder = show_folder_name(doc)
-                    base_folder = folder
-                    n = 2
-                    while folder in shows_dir.children:
-                        folder = f"{base_folder} [{n}]"
-                        n += 1
-                    folder_path = f"/TV Shows/{folder}"
-                    snode = VNode(path=folder_path, name=folder, is_dir=True,
-                                  media_type="tv", tmdb_id=doc.get("tmdb_id"), db_index=db_index)
-                    shows_dir.children[folder] = snode
-
-                    # tvshow.nfo
-                    nfo_bytes = tvshow_nfo(doc).encode("utf-8")
-                    snode.children["tvshow.nfo"] = VNode(
-                        path=f"{folder_path}/tvshow.nfo",
-                        name="tvshow.nfo",
-                        is_dir=False,
-                        size=len(nfo_bytes),
-                        content_type="text/xml; charset=utf-8",
-                        kind="show_nfo",
-                        nfo_body=nfo_bytes,
-                        media_type="tv",
-                        tmdb_id=doc.get("tmdb_id"),
-                        db_index=db_index,
-                    )
-
-                    for season in doc.get("seasons") or []:
-                        sn = int(season.get("season_number") or 0)
-                        season_name = f"Season {sn:02d}"
-                        season_path = f"{folder_path}/{season_name}"
-                        season_node = VNode(
-                            path=season_path,
-                            name=season_name,
-                            is_dir=True,
-                            media_type="tv",
-                            tmdb_id=doc.get("tmdb_id"),
-                            db_index=db_index,
-                            season_number=sn,
-                        )
-                        snode.children[season_name] = season_node
-
-                        # season.nfo
-                        snfo = season_nfo(doc, sn).encode("utf-8")
-                        season_node.children["season.nfo"] = VNode(
-                            path=f"{season_path}/season.nfo",
-                            name="season.nfo",
-                            is_dir=False,
-                            size=len(snfo),
-                            content_type="text/xml; charset=utf-8",
-                            kind="season_nfo",
-                            nfo_body=snfo,
-                            media_type="tv",
-                            tmdb_id=doc.get("tmdb_id"),
-                            db_index=db_index,
-                            season_number=sn,
-                        )
-
-                        for ep in season.get("episodes") or []:
-                            en = int(ep.get("episode_number") or 0)
-                            ep_title = safe_name(ep.get("title") or f"Episode {en}", 80)
-                            show_short = safe_name(doc.get("title_english") or doc.get("title") or "Show", 60)
-                            qualities = ep.get("telegram") or []
-                            for qual in qualities:
-                                vnode = self._episode_video_node(
-                                    season_path, show_short, sn, en, ep_title, doc, ep, qual
-                                )
-                                if vnode and vnode.name not in season_node.children:
-                                    season_node.children[vnode.name] = vnode
-                            # one episode NFO (shared across qualities)
-                            ep_nfo_name = f"{show_short} S{sn:02d}E{en:02d} - {ep_title}.nfo"
-                            ep_nfo_bytes = episode_nfo(doc, sn, ep).encode("utf-8")
-                            season_node.children[ep_nfo_name] = VNode(
-                                path=f"{season_path}/{ep_nfo_name}",
-                                name=ep_nfo_name,
-                                is_dir=False,
-                                size=len(ep_nfo_bytes),
-                                content_type="text/xml; charset=utf-8",
-                                kind="episode_nfo",
-                                nfo_body=ep_nfo_bytes,
-                                media_type="tv",
-                                tmdb_id=doc.get("tmdb_id"),
-                                db_index=db_index,
-                                season_number=sn,
-                                episode_number=en,
-                            )
-                    apply_visibility(snode, *doc_visibility(doc))
-                    show_count += 1
+                    try:
+                        if self._add_show(shows_dir, doc, db_index):
+                            show_count += 1
+                    except Exception as e:
+                        LOGGER.warning("[WebDAV] skipped show %s on %s: %s", doc.get("tmdb_id"), db_key, e)
             except Exception as e:
                 LOGGER.warning("[WebDAV] tv scan failed on %s: %s", db_key, e)
 
         LOGGER.info("[WebDAV] Tree ready: %s movies, %s shows", movie_count, show_count)
         return root
+
+    def _add_movie(self, movies_dir: VNode, doc: dict, db_index: int) -> bool:
+        doc = _oid_str(doc)
+        doc.setdefault("db_index", db_index)
+        folder = unique_name(movie_folder_name(doc), movies_dir.children, " [{n}]")
+        folder_path = f"/Movies/{folder}"
+        fnode = VNode(path=folder_path, name=folder, is_dir=True,
+                      media_type="movie", tmdb_id=doc.get("tmdb_id"), db_index=db_index)
+
+        # NFO
+        nfo_name = f"{folder}.nfo"
+        nfo_bytes = movie_nfo(doc).encode("utf-8")
+        fnode.children[nfo_name] = VNode(
+            path=f"{folder_path}/{nfo_name}",
+            name=nfo_name,
+            is_dir=False,
+            size=len(nfo_bytes),
+            content_type="text/xml; charset=utf-8",
+            kind="movie_nfo",
+            nfo_body=nfo_bytes,
+            media_type="movie",
+            tmdb_id=doc.get("tmdb_id"),
+            db_index=db_index,
+        )
+
+        #----- every quality is a separate file; same label → "(2)", "(3)" in stored order
+        seen_ids = set()
+        for qual in doc.get("telegram") or []:
+            sid = qual.get("id")
+            if sid and sid in seen_ids:
+                continue
+            video_node = self._movie_video_node(folder_path, folder, doc, qual)
+            if video_node:
+                _add_unique(fnode, video_node)
+                if sid:
+                    seen_ids.add(sid)
+        apply_visibility(fnode, *doc_visibility(doc))
+        movies_dir.children[folder] = fnode
+        return True
+
+    def _add_show(self, shows_dir: VNode, doc: dict, db_index: int) -> bool:
+        doc = _oid_str(doc)
+        doc.setdefault("db_index", db_index)
+        folder = unique_name(show_folder_name(doc), shows_dir.children, " [{n}]")
+        folder_path = f"/TV Shows/{folder}"
+        snode = VNode(path=folder_path, name=folder, is_dir=True,
+                      media_type="tv", tmdb_id=doc.get("tmdb_id"), db_index=db_index)
+
+        # tvshow.nfo
+        nfo_bytes = tvshow_nfo(doc).encode("utf-8")
+        snode.children["tvshow.nfo"] = VNode(
+            path=f"{folder_path}/tvshow.nfo",
+            name="tvshow.nfo",
+            is_dir=False,
+            size=len(nfo_bytes),
+            content_type="text/xml; charset=utf-8",
+            kind="show_nfo",
+            nfo_body=nfo_bytes,
+            media_type="tv",
+            tmdb_id=doc.get("tmdb_id"),
+            db_index=db_index,
+        )
+
+        show_short = safe_name(doc.get("title_english") or doc.get("title") or "Show", 60)
+        for season in doc.get("seasons") or []:
+            try:
+                sn = int(season.get("season_number") or 0)
+            except (TypeError, ValueError):
+                LOGGER.warning("[WebDAV] bad season_number %r in show %s", season.get("season_number"), doc.get("tmdb_id"))
+                continue
+            season_name = f"Season {sn:02d}"
+            season_path = f"{folder_path}/{season_name}"
+            #----- duplicate season entries share one folder
+            season_node = snode.children.get(season_name)
+            if season_node is None:
+                season_node = VNode(
+                    path=season_path,
+                    name=season_name,
+                    is_dir=True,
+                    media_type="tv",
+                    tmdb_id=doc.get("tmdb_id"),
+                    db_index=db_index,
+                    season_number=sn,
+                )
+                snode.children[season_name] = season_node
+
+                # season.nfo
+                snfo = season_nfo(doc, sn).encode("utf-8")
+                season_node.children["season.nfo"] = VNode(
+                    path=f"{season_path}/season.nfo",
+                    name="season.nfo",
+                    is_dir=False,
+                    size=len(snfo),
+                    content_type="text/xml; charset=utf-8",
+                    kind="season_nfo",
+                    nfo_body=snfo,
+                    media_type="tv",
+                    tmdb_id=doc.get("tmdb_id"),
+                    db_index=db_index,
+                    season_number=sn,
+                )
+
+            for ep in season.get("episodes") or []:
+                try:
+                    self._add_episode(season_node, season_path, show_short, sn, doc, ep)
+                except Exception as e:
+                    LOGGER.warning("[WebDAV] skipped episode %r of show %s: %s",
+                                   ep.get("episode_number") if isinstance(ep, dict) else ep, doc.get("tmdb_id"), e)
+        apply_visibility(snode, *doc_visibility(doc))
+        shows_dir.children[folder] = snode
+        return True
+
+    def _add_episode(self, season_node: VNode, season_path: str, show_short: str, sn: int, doc: dict, ep: dict) -> None:
+        en = int(ep.get("episode_number") or 0)
+        ep_title = safe_name(ep.get("title") or f"Episode {en}", 80)
+        seen_ids = set()
+        for qual in ep.get("telegram") or []:
+            sid = qual.get("id")
+            if sid and sid in seen_ids:
+                continue
+            vnode = self._episode_video_node(season_path, show_short, sn, en, ep_title, doc, ep, qual)
+            if vnode:
+                _add_unique(season_node, vnode)
+                if sid:
+                    seen_ids.add(sid)
+        # one episode NFO (shared across qualities)
+        ep_nfo_name = f"{show_short} S{sn:02d}E{en:02d} - {ep_title}.nfo"
+        if ep_nfo_name in season_node.children:
+            return
+        ep_nfo_bytes = episode_nfo(doc, sn, ep).encode("utf-8")
+        season_node.children[ep_nfo_name] = VNode(
+            path=f"{season_path}/{ep_nfo_name}",
+            name=ep_nfo_name,
+            is_dir=False,
+            size=len(ep_nfo_bytes),
+            content_type="text/xml; charset=utf-8",
+            kind="episode_nfo",
+            nfo_body=ep_nfo_bytes,
+            media_type="tv",
+            tmdb_id=doc.get("tmdb_id"),
+            db_index=doc.get("db_index"),
+            season_number=sn,
+            episode_number=en,
+        )
 
     def _movie_video_node(self, folder_path: str, folder: str, doc: dict, qual: dict) -> Optional[VNode]:
         qlabel = safe_name(str(qual.get("quality") or "Unknown"), 20)
@@ -503,6 +529,27 @@ class WebDAVFilesystem:
             season_number=sn,
             episode_number=en,
         )
+
+
+#----- first free name: "name", then "<stem><suffix(2)><ext>", (3)… — the original name stays first
+def unique_name(name: str, taken, suffix: str = " ({n})", ext: str = "") -> str:
+    stem = name[: -len(ext)] if ext and name.endswith(ext) else name
+    tail = name[len(stem):]
+    candidate = name
+    n = 2
+    while candidate in taken:
+        candidate = f"{stem}{suffix.format(n=n)}{tail}"
+        n += 1
+    return candidate
+
+
+#----- add a video node; a name clash with another file gets a "(2)" suffix instead of being dropped
+def _add_unique(parent: VNode, node: VNode) -> None:
+    name = unique_name(node.name, parent.children, ext=os.path.splitext(node.name)[1])
+    if name != node.name:
+        node.name = name
+        node.path = f"{node.path.rsplit('/', 1)[0]}/{name}"
+    parent.children[name] = node
 
 
 def normalize_path(path: str) -> str:

@@ -1232,6 +1232,26 @@ class Database:
         return result.modified_count > 0
 
     #----- Locate an existing doc across storage DBs by imdb_id, then tmdb_id, then title+year
+    #----- Real provider ids only: synthetic tg… imdb ids and negative tmdb ids never conflict
+    @staticmethod
+    def _provider_ids_conflict(doc: dict, imdb_id, tmdb_id) -> bool:
+        def real_imdb(v):
+            v = str(v or "").strip().lower()
+            return v if v.startswith("tt") else None
+
+        def real_tmdb(v):
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                return None
+            return v if v > 0 else None
+
+        a, b = real_imdb(doc.get("imdb_id")), real_imdb(imdb_id)
+        if a and b and a != b:
+            return True
+        a, b = real_tmdb(doc.get("tmdb_id")), real_tmdb(tmdb_id)
+        return bool(a and b and a != b)
+
     async def _find_existing_media(
         self, collection_name: str, imdb_id, tmdb_id, title, release_year, total_storage_dbs: int, kitsu_id=None
     ) -> Tuple[Optional[dict], Optional[str], Optional[int]]:
@@ -1250,6 +1270,9 @@ class Database:
                     pass
             if not doc and title and release_year:
                 doc = await col.find_one({"title": title, "release_year": release_year})
+                #----- Same name + year but a different real IMDb/TMDb id is another title, not a duplicate
+                if doc and self._provider_ids_conflict(doc, imdb_id, tmdb_id):
+                    doc = None
             if doc:
                 return doc, f"storage_{db_index}", db_index
         return None, None, None
@@ -1911,18 +1934,20 @@ class Database:
             
             results.extend(await _search(active_db))
             
-            if len(results) < page_size:
+            #----- Walk older DBs until this page is filled (skip + page_size, not just page_size)
+            if len(results) < skip + page_size:
                 previous_db_index = self.current_db_index - 1
-                while previous_db_index > 0 and len(results) < page_size:
+                while previous_db_index > 0 and len(results) < skip + page_size:
                     prev_db_key = f"storage_{previous_db_index}"
                     prev_db = self.dbs[prev_db_key]
                     results.extend(await _search(prev_db))
                     dbs_checked.append(previous_db_index)
                     previous_db_index -= 1
 
+            #----- Count every storage DB, not only the ones read for this page (cached 60 s per query)
             total_count = sum(await gather(*(
                 self._count(f"storage_{i}", coll, match)
-                for i in dbs_checked for coll, match, _ in searches
+                for i in range(1, self.current_db_index + 1) for coll, match, _ in searches
             )))
             
             paged_results = results[skip:skip + page_size]
@@ -2539,38 +2564,35 @@ class Database:
         except (TypeError, ValueError):
             return False
 
+    #----- Day/month rollover without lost bytes: each reset only fires while the stored period is older
+    #----- than the current one, so concurrent flushes at midnight cannot wipe each other's $inc
     async def update_token_usage(self, token: str, bytes_delta: int):
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        month_str = datetime.now(timezone.utc).strftime("%Y-%m")
-        
-        token_doc = await self.dbs["tracking"]["api_tokens"].find_one({"token": token})
-        if not token_doc:
-             return
+        now = datetime.now(timezone.utc)
+        today_str = now.strftime("%Y-%m-%d")
+        month_str = now.strftime("%Y-%m")
+        tokens = self.dbs["tracking"]["api_tokens"]
+        inc = {"$inc": {
+            "usage.total_bytes": bytes_delta,
+            "usage.daily.bytes": bytes_delta,
+            "usage.monthly.bytes": bytes_delta,
+        }}
 
-        current_daily = token_doc.get("usage", {}).get("daily", {})
-        if current_daily.get("date") != today_str:
-            await self.dbs["tracking"]["api_tokens"].update_one(
-                {"token": token},
-                {"$set": {"usage.daily": {"date": today_str, "bytes": 0}}}
-            )
-
-        current_monthly = token_doc.get("usage", {}).get("monthly", {})
-        if current_monthly.get("month") != month_str:
-            await self.dbs["tracking"]["api_tokens"].update_one(
-                {"token": token},
-                {"$set": {"usage.monthly": {"month": month_str, "bytes": 0}}}
-            )
-
-        await self.dbs["tracking"]["api_tokens"].update_one(
-            {"token": token},
-            {
-                "$inc": {
-                    "usage.total_bytes": bytes_delta,
-                    "usage.daily.bytes": bytes_delta,
-                    "usage.monthly.bytes": bytes_delta
-                }
-            }
+        #----- Fast path: same day and month as stored
+        result = await tokens.update_one(
+            {"token": token, "usage.daily.date": today_str, "usage.monthly.month": month_str}, inc
         )
+        if result.matched_count:
+            return
+
+        await tokens.update_one(
+            {"token": token, "usage.daily.date": {"$not": {"$gte": today_str}}},
+            {"$set": {"usage.daily": {"date": today_str, "bytes": 0}}},
+        )
+        await tokens.update_one(
+            {"token": token, "usage.monthly.month": {"$not": {"$gte": month_str}}},
+            {"$set": {"usage.monthly": {"month": month_str, "bytes": 0}}},
+        )
+        await tokens.update_one({"token": token}, inc)
 
     async def update_api_token_limits(self, token: str, daily_limit_gb: float, monthly_limit_gb: float) -> bool:
         result = await self.dbs["tracking"]["api_tokens"].update_one(
@@ -2642,7 +2664,7 @@ class Database:
                             "tmdb_id": movie.get("tmdb_id"),
                             "db_index": movie.get("db_index", i),
                             "title": movie.get("title"),
-                            "year": movie.get("year"),
+                            "year": movie.get("release_year") or movie.get("year"),
                             "poster": movie.get("poster"),
                             "quality_id": quality.get("id"),
                             "quality": quality.get("quality"),
@@ -2655,7 +2677,7 @@ class Database:
             tv_cursor = db["tv"].find({"seasons.episodes.telegram.is_dead": True})
             async for tv in tv_cursor:
                 title = tv.get("title")
-                year = tv.get("year")
+                year = tv.get("release_year") or tv.get("year")
                 poster = tv.get("poster")
                 for season in tv.get("seasons", []):
                     s_num = season.get("season_number")
@@ -2960,9 +2982,20 @@ class Database:
             identity_filters.append({"imdb_id": new_imdb_id})
         identity_filters.append({"tmdb_id": new_tmdb_id})
 
+        #----- Duplicate with the new identity: same DB first, then the other storage DBs
+        target_collection, target_index = collection, db_index
         existing_other = await collection.find_one({
             "$and": [{"$or": identity_filters}, {"_id": {"$ne": source_id}}]
         })
+        if not existing_other:
+            for other_index in range(1, self.current_db_index + 1):
+                if other_index == db_index or f"storage_{other_index}" not in self.dbs:
+                    continue
+                other_collection = self.dbs[f"storage_{other_index}"][collection_name]
+                existing_other = await other_collection.find_one({"$or": identity_filters})
+                if existing_other:
+                    target_collection, target_index = other_collection, other_index
+                    break
 
         if existing_other:
             if collection_name == "movie":
@@ -2986,11 +3019,16 @@ class Database:
             if collection_name == "tv" and episode_refresher:
                 existing_other["seasons"] = await episode_refresher(existing_other)
 
+            #----- Write the merged target before dropping the source so a failure cannot lose files
+            await target_collection.replace_one({"_id": existing_other["_id"]}, existing_other)
             await collection.delete_one({"_id": source_id})
-            await collection.replace_one({"_id": existing_other["_id"]}, existing_other)
 
-            updated_doc = await collection.find_one({"_id": existing_other["_id"]})
-            return convert_objectid_to_str(updated_doc) if updated_doc else None
+            updated_doc = await target_collection.find_one({"_id": existing_other["_id"]})
+            if not updated_doc:
+                return None
+            updated_doc = convert_objectid_to_str(updated_doc)
+            updated_doc["db_index"] = target_index
+            return updated_doc
 
         if collection_name == "tv" and episode_refresher:
             current_doc["seasons"] = await episode_refresher(current_doc)

@@ -1,5 +1,6 @@
 import asyncio
 import re
+import time
 from datetime import datetime, timedelta
 
 from pyrogram import Client
@@ -23,8 +24,11 @@ helpers: list = []
 _pools: dict = {}
 _known = BoundedDict(5000)
 _next_index = 1000
-_copy_lock = asyncio.Lock()
+_copy_locks: dict = {}
 _pool_lock = asyncio.Lock()
+#----- token -> time its pool last failed to start; retried only after POOL_RETRY_AFTER
+_pool_failed: dict = {}
+POOL_RETRY_AFTER = 180
 
 
 def _tokens():
@@ -118,16 +122,28 @@ async def _stop(pool: dict) -> None:
 
 
 async def stop_pool(token: str) -> None:
+    _pool_failed.pop(token, None)
     await _stop(_pools.pop(token, {}))
 
 
 async def pool_for(token_data: dict):
     token = token_data["token"]
+    if token in _pools:
+        return _pools[token]
+    #----- A pool that just failed is not restarted on every stream request
+    failed_at = _pool_failed.get(token)
+    if failed_at and time.monotonic() - failed_at < POOL_RETRY_AFTER:
+        return None
     async with _pool_lock:
         if token not in _pools:
+            failed_at = _pool_failed.get(token)
+            if failed_at and time.monotonic() - failed_at < POOL_RETRY_AFTER:
+                return None
             pool = await _start_pool(token_data["own_bots"]["bots"])
             if not pool:
+                _pool_failed[token] = time.monotonic()
                 return None
+            _pool_failed.pop(token, None)
             _pools[token] = pool
     return _pools[token]
 
@@ -150,7 +166,8 @@ async def _copy(token: str, channel: int, chat: int, msg: int) -> int:
     if doc:
         _known[key] = (doc["msg"], now)
         return doc["msg"]
-    async with _copy_lock:
+    #----- per-token lock: one token's slow copy does not block every other token
+    async with _copy_locks.setdefault(token, asyncio.Lock()):
         doc = await _copies().find_one({"_id": key})
         if doc:
             _known[key] = (doc["msg"], now)

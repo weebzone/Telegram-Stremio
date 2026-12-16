@@ -1,5 +1,6 @@
 from datetime import datetime
-from logging import ERROR, INFO, FileHandler, Formatter, StreamHandler, basicConfig, getLogger
+from logging import ERROR, INFO, Formatter, StreamHandler, basicConfig, getLogger
+from logging.handlers import RotatingFileHandler
 
 import pytz
 
@@ -15,7 +16,8 @@ class ISTFormatter(Formatter):
 
 #----- Root logging configuration
 formatter = ISTFormatter("[%(asctime)s] [%(levelname)s] - %(message)s", "%d-%b-%y %I:%M:%S %p")
-file_handler = FileHandler("log.txt")
+#----- Rotate at 10 MB, keep 3 old files (log.txt.1 … log.txt.3)
+file_handler = RotatingFileHandler("log.txt", maxBytes=10 * 1024 * 1024, backupCount=3, encoding="utf-8")
 stream_handler = StreamHandler()
 file_handler.setFormatter(formatter)
 stream_handler.setFormatter(formatter)

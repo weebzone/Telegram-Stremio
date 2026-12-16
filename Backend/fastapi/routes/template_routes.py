@@ -189,6 +189,8 @@ async def edit_media_page(request: Request, tmdb_id: int, db_index: int, media_t
         media_details = await db.get_document(media_type, tmdb_id, db_index)
         if not media_details:
             raise HTTPException(status_code=404, detail="Media not found")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

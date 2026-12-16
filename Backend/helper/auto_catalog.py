@@ -256,6 +256,34 @@ async def _enabled_catalog_names(db) -> Set[str]:
     return {CATALOG_BY_KEY[key]["name"] for key in keys if key in CATALOG_BY_KEY}
 
 
+#----- "Latest Releases" is time-based (release_year >= last year), so it is re-derived every run
+def _is_recent(doc: dict) -> bool:
+    try:
+        return int(doc.get("release_year")) >= datetime.utcnow().year - 1
+    except (TypeError, ValueError):
+        return False
+
+
+def _with_recent(doc: dict, tags: List[str]) -> List[str]:
+    out = {t for t in (tags or []) if t != RECENT}
+    if _is_recent(doc):
+        out.add(RECENT)
+    return sorted(out)
+
+
+class _TMDBUnavailable(Exception):
+    pass
+
+
+#----- 200 → body, 404 → {} (title really missing), anything else (429/5xx) → raise so it is not cached
+def _tmdb_json(resp) -> dict:
+    if resp.status_code == 200:
+        return resp.json()
+    if resp.status_code == 404:
+        return {}
+    raise _TMDBUnavailable(f"TMDB HTTP {resp.status_code}")
+
+
 def classify_media_from_tmdb(doc: dict, details: dict, watch_data: dict, enabled_names: Set[str]) -> dict:
     tags: Set[str] = set()
     providers: Set[str] = set()
@@ -298,12 +326,8 @@ def classify_media_from_tmdb(doc: dict, details: dict, watch_data: dict, enabled
     except Exception:
         pass
 
-    if doc.get("release_year"):
-        try:
-            if int(doc.get("release_year")) >= datetime.utcnow().year - 1:
-                tags.add(RECENT)
-        except Exception:
-            pass
+    if _is_recent(doc):
+        tags.add(RECENT)
 
     provider_names = _extract_provider_names(watch_data)
     if provider_names:
@@ -376,10 +400,9 @@ async def _fetch_tmdb_data(client: httpx.AsyncClient, doc: dict) -> tuple[dict, 
                 f"https://api.themoviedb.org/3/find/{imdb_id}",
                 params={"api_key": api_key, "external_source": "imdb_id"},
             )
-            if resp.status_code != 200:
-                return None
+            body = _tmdb_json(resp)
             result_key = "tv_results" if media_type == "tv" else "movie_results"
-            results = resp.json().get(result_key) or []
+            results = body.get(result_key) or []
             return results[0].get("id") if results else None
 
         tmdb_id = await _cached_call(_TMDB_FIND_CACHE, (media_type, imdb_id), "find", _find)
@@ -393,22 +416,24 @@ async def _fetch_tmdb_data(client: httpx.AsyncClient, doc: dict) -> tuple[dict, 
             f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}",
             params={"api_key": api_key, "language": "en-US", "append_to_response": "keywords"},
         )
-        return resp.json() if resp.status_code == 200 else {}
+        return _tmdb_json(resp)
 
     async def _providers():
         resp = await client.get(
             f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}/watch/providers",
             params={"api_key": api_key},
         )
-        return resp.json() if resp.status_code == 200 else {}
+        return _tmdb_json(resp)
 
     details, providers = await asyncio.gather(
         _cached_call(_TMDB_DETAILS_CACHE, (media_type, tmdb_id), "details", _details),
         _cached_call(_TMDB_PROVIDERS_CACHE, (media_type, tmdb_id), "providers", _providers),
         return_exceptions=True,
     )
-    details = details if not isinstance(details, Exception) else {}
-    providers = providers if not isinstance(providers, Exception) else {}
+    #----- A failed fetch must not mark the title synced with empty data
+    for result in (details, providers):
+        if isinstance(result, Exception):
+            raise _TMDBUnavailable(str(result) or type(result).__name__)
     return details, providers
 
 
@@ -464,7 +489,9 @@ async def _classify_one(db, client: httpx.AsyncClient, semaphore: asyncio.Semaph
             return doc, classification
         except Exception as e:
             LOGGER.warning(f"Auto catalog classification failed for {doc.get('title')} ({doc.get('tmdb_id')}): {e}")
-            return doc, {"auto_tags": _stored_tags(doc)}
+            #----- Not marked synced (retried next run); local tags (Top Rated/Latest/Anime…) still apply now
+            local = classify_media_from_tmdb(doc, {}, {}, enabled_names).get("auto_tags") or []
+            return doc, {"auto_tags": _with_recent(doc, [*_stored_tags(doc), *local])}
 
 
 async def sync_single_media(db, *, tmdb_id, media_type: str) -> dict:
@@ -592,9 +619,25 @@ async def _flush_quick_items(db, catalog_items: Dict[str, List[dict]]) -> None:
                 )
 
 
+#----- Persist re-derived tags without touching updated_on (that would force a TMDB re-sync)
+async def _save_tags(db, doc: dict, tags: List[str]) -> None:
+    try:
+        coll = db.dbs[f"storage_{int(doc.get('db_index', 1))}"][_media_type(doc)]
+        await coll.update_one({"_id": doc["_id"]}, {"$set": {"auto_tags": tags}})
+    except Exception as e:
+        LOGGER.warning(f"Auto catalog tag refresh failed for {doc.get('title')}: {e}")
+
+
 async def _rebuild_auto_catalogs(db, catalog_items: Dict[str, List[dict]], enabled_names: Set[str]) -> None:
     collection = db.dbs["tracking"]["custom_catalogs"]
     now = datetime.utcnow()
+
+    #----- Enabled catalogs whose titles all left are emptied (existing ones only; no empty catalog is created)
+    for name in sorted(enabled_names - set(catalog_items)):
+        await collection.update_one(
+            {"auto_key": _catalog_key(name)},
+            {"$set": {"items": [], "item_count": 0, "updated_at": now, "last_auto_sync": now}},
+        )
 
     for name, items in catalog_items.items():
         seen = set()
@@ -722,7 +765,11 @@ async def run_auto_catalog_sync(db, *, force: bool = False, force_refresh: bool 
                     #----- Already-tagged titles skip TMDB; reuse their stored tags
                     if already_synced:
                         skipped += 1
-                        collect(doc, _stored_tags(doc))
+                        stored = _stored_tags(doc)
+                        tags = _with_recent(doc, stored)
+                        if tags != sorted(stored):
+                            await _save_tags(db, doc, tags)
+                        collect(doc, tags)
                         continue
 
                     classified += 1
