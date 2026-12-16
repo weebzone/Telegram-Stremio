@@ -5,7 +5,6 @@ import secrets
 import time
 from collections import deque
 from contextvars import ContextVar
-from typing import Dict
 from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -20,7 +19,8 @@ from Backend.helper.bounded import BoundedDict
 from Backend.helper.analytics import client_ip_from, record_stream_start
 from Backend.helper import own_bots
 from Backend.helper.cf_stream import cf_stream_url
-from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS, ByteStreamer
+from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS, ByteStreamer, drop_streamer, get_streamer, range_plan
+from Backend.helper.custom_dl import _streamers as _streamer_by_client
 from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.pyro import get_thumb_download_target
 from Backend.helper.settings_manager import SettingsManager
@@ -40,7 +40,6 @@ from Backend.pyrofork.bot import (
 
 router = APIRouter(tags=["Streaming"])
 
-_streamer_by_client: Dict = {}
 _rr_counter: int = 0
 _pool: ContextVar = ContextVar("pool", default=None)
 
@@ -133,11 +132,9 @@ def get_parallel_prefetch(client_count: int) -> tuple[int, int]:
     return value, value
 
 
-#----- Reuse (or lazily create) the cached ByteStreamer for a client index
+#----- Reuse (or lazily create) the cached ByteStreamer for a client index (shared with the speed test)
 def _get_streamer(tg_client, index: int) -> ByteStreamer:
-    if tg_client not in _streamer_by_client:
-        _streamer_by_client[tg_client] = ByteStreamer(tg_client, index)
-    return _streamer_by_client[tg_client]
+    return get_streamer(tg_client, index)
 
 
 def warm_streamers() -> None:
@@ -381,14 +378,17 @@ async def media_streamer(request: Request, chat_id: int, msg_id: int, token: str
     start, end = parse_range_header(range_header, file_size)
     req_length = end - start + 1
     chunk_size = 1024 * 1024
-    offset = start - (start % chunk_size)
-    first_part_cut = start - offset
-    last_part_cut = (end % chunk_size) + 1
-    part_count = math.ceil(end / chunk_size) - math.floor(offset / chunk_size)
+    file_name, mime_type = _resolve_filename_mime(file_id)
+    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
+
+    #----- HEAD: headers only, no prefetch / extra clients / registry / work_load / usage tracking
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
+    offset, first_part_cut, last_part_cut, part_count = range_plan(start, end, chunk_size)
     stream_id = secrets.token_hex(8)
     decoded_name = unquote(request.path_params.get("name", ""))
     final_title = await _lookup_title(stream_id_hash, decoded_name)
-    file_name, mime_type = _resolve_filename_mime(file_id)
     meta = {
         "request_path": str(request.url.path),
         "client_host": request.client.host if request.client else None,
@@ -436,11 +436,6 @@ async def media_streamer(request: Request, chat_id: int, msg_id: int, token: str
     )
 
     asyncio.create_task(track_usage(stream_id, token, token_data))
-
-    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=headers)
     return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
 
@@ -454,10 +449,14 @@ async def virtual_media_streamer(request: Request, parts_payload: list, token: s
     start, end = parse_range_header(range_header, file_size)
     req_length = end - start + 1
     chunk_size = 1024 * 1024
+    file_name, mime_type = _resolve_filename_mime(parts[0]["file_id"])
+    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
     stream_id = secrets.token_hex(8)
     decoded_name = unquote(request.path_params.get("name", ""))
     final_title = await _lookup_title(stream_id_hash, decoded_name)
-    file_name, mime_type = _resolve_filename_mime(parts[0]["file_id"])
 
     meta = {
         "request_path": str(request.url.path),
@@ -470,20 +469,14 @@ async def virtual_media_streamer(request: Request, parts_payload: list, token: s
     }
 
     parallelism, prefetch_count = _prefetch_for(index)
-
     asyncio.create_task(track_usage(stream_id, token, token_data))
-
-    common_headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=common_headers)
 
     body_gen = virtual_stream_generator(
         parts=parts, start=start, end=end, chunk_size=chunk_size,
         streamer=streamer, client_index=index, request=request, meta=meta,
         stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count,
     )
-    return StreamingResponse(body_gen, headers=common_headers, status_code=status, media_type=mime_type)
+    return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
 
 _userbot_streamer: ByteStreamer = None
@@ -495,7 +488,9 @@ def _get_userbot_streamer() -> ByteStreamer:
     if botmod.Userbot is None:
         return None
     if _userbot_streamer is None or _userbot_streamer.client is not botmod.Userbot:
-        _userbot_streamer = ByteStreamer(botmod.Userbot, USERBOT_CLIENT_INDEX)
+        if _userbot_streamer is not None:
+            drop_streamer(_userbot_streamer.client)
+        _userbot_streamer = get_streamer(botmod.Userbot, USERBOT_CLIENT_INDEX)
     return _userbot_streamer
 
 
@@ -517,13 +512,13 @@ async def global_media_streamer(request: Request, chat_id: int, msg_id: int, tok
     start, end = parse_range_header(range_header, file_size)
     req_length = end - start + 1
     chunk_size = 1024 * 1024
-    offset = start - (start % chunk_size)
-    first_part_cut = start - offset
-    last_part_cut = (end % chunk_size) + 1
-    part_count = math.ceil(end / chunk_size) - math.floor(offset / chunk_size)
-    stream_id = secrets.token_hex(8)
-
     file_name, mime_type = _resolve_filename_mime(file_id)
+    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
+    offset, first_part_cut, last_part_cut, part_count = range_plan(start, end, chunk_size)
+    stream_id = secrets.token_hex(8)
     meta = {
         "request_path": str(request.url.path),
         "client_host": request.client.host if request.client else None,
@@ -533,13 +528,6 @@ async def global_media_streamer(request: Request, chat_id: int, msg_id: int, tok
         "token": token,
         "global_search": True,
     }
-
-    asyncio.create_task(track_usage(stream_id, token, token_data))
-
-    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=headers)
 
     body_gen = await streamer.prefetch_stream(
         file_id=file_id,
@@ -557,6 +545,7 @@ async def global_media_streamer(request: Request, chat_id: int, msg_id: int, tok
         chat_id=chat_id,
         message_id=msg_id,
     )
+    asyncio.create_task(track_usage(stream_id, token, token_data))
     return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
 
@@ -574,10 +563,14 @@ async def global_virtual_media_streamer(request: Request, parts_payload: list, t
     start, end = parse_range_header(range_header, file_size)
     req_length = end - start + 1
     chunk_size = 1024 * 1024
+    file_name, mime_type = _resolve_filename_mime(parts[0]["file_id"])
+    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
     stream_id = secrets.token_hex(8)
     decoded_name = unquote(request.path_params.get("name", ""))
     final_title = await _lookup_title(stream_id_hash, decoded_name)
-    file_name, mime_type = _resolve_filename_mime(parts[0]["file_id"])
 
     meta = {
         "request_path": str(request.url.path),
@@ -589,13 +582,7 @@ async def global_virtual_media_streamer(request: Request, parts_payload: list, t
         "global_search": True,
         "split_parts": len(parts),
     }
-
     asyncio.create_task(track_usage(stream_id, token, token_data))
-
-    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=headers)
 
     body_gen = virtual_stream_generator(
         parts=parts, start=start, end=end, chunk_size=chunk_size,
@@ -655,9 +642,13 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
     range_header = request.headers.get("Range", "")
     start, end = parse_range_header(range_header, inner_size)
     req_length = end - start + 1
-    stream_id = secrets.token_hex(8)
     inner_name = (entry.get("name") or "").split("/")[-1] or unquote(request.path_params.get("name", "")) or "video.mkv"
     mime_type = mimetypes.guess_type(inner_name)[0] or "video/x-matroska"
+    headers, status = _build_stream_headers(mime_type, inner_name, req_length, range_header, start, end, inner_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
+    stream_id = secrets.token_hex(8)
 
     meta = {
         "request_path": str(request.url.path),
@@ -669,10 +660,6 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
         "zip_parts": len(parts),
     }
     asyncio.create_task(track_usage(stream_id, token, token_data))
-
-    headers, status = _build_stream_headers(mime_type, inner_name, req_length, range_header, start, end, inner_size)
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=headers)
 
     body_gen = virtual_stream_generator(
         parts=parts, start=data_offset + start, end=data_offset + end, chunk_size=1024 * 1024,

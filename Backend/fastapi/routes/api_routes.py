@@ -27,7 +27,7 @@ from Backend.helper.auto_catalog import (
     update_auto_catalog_settings,
 )
 from Backend.helper.backup import export_config, import_config
-from Backend.helper.custom_dl import ByteStreamer, _speed_test_single_client, run_speed_test
+from Backend.helper.custom_dl import _speed_test_single_client, get_streamer, run_speed_test
 from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.health import run_health_checks
 from Backend.helper.manual_add import resolve_telegram_message, retag_media, stamp_caption_by_ref
@@ -499,8 +499,8 @@ async def speed_test_stream_api(
         #----- Resolve the FileId to report the target DC
         target_dc = "?"
         try:
-            primary_client = multi_clients.get(0) or next(iter(multi_clients.values()))
-            streamer = ByteStreamer(primary_client)
+            primary_idx = 0 if 0 in multi_clients else next(iter(multi_clients))
+            streamer = get_streamer(multi_clients[primary_idx], primary_idx)
             file_id = await streamer.get_file_properties(chat_id, int(msg_id))
             target_dc = file_id.dc_id
         except Exception:

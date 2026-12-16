@@ -62,6 +62,15 @@ def _ensure_stale_cleaner():
         asyncio.create_task(_cleanup_stale_streams())
 
 
+#----- Map an inclusive byte range onto aligned chunks -> (offset, first_part_cut, last_part_cut, part_count)
+def range_plan(start: int, end: int, chunk_size: int) -> Tuple[int, int, int, int]:
+    offset = start - (start % chunk_size)
+    first_part_cut = start - offset
+    last_part_cut = (end % chunk_size) + 1
+    part_count = end // chunk_size - offset // chunk_size + 1
+    return offset, first_part_cut, last_part_cut, part_count
+
+
 #----- Telegram file byte streamer with prefetch, multi-client parallelism, and telemetry
 class ByteStreamer:
     CHUNK_SIZE = 1024 * 1024
@@ -75,9 +84,17 @@ class ByteStreamer:
         self._session_lock = asyncio.Lock()
         if client_index >= 0:
             ByteStreamer._instances[client_index] = self
-        asyncio.create_task(self._clean_cache())
-        asyncio.create_task(self._prewarm_sessions())
+        #----- Keep task refs so they are not garbage-collected and can be cancelled via close()
+        self._tasks = [
+            asyncio.create_task(self._clean_cache()),
+            asyncio.create_task(self._prewarm_sessions()),
+        ]
         _ensure_stale_cleaner()
+
+    def close(self) -> None:
+        for t in self._tasks:
+            if not t.done():
+                t.cancel()
 
     async def _prewarm_sessions(self):
         common_dcs = [1, 2, 4, 5]
@@ -86,6 +103,7 @@ class ByteStreamer:
         for dc in common_dcs:
             if dc in self.client.media_sessions:
                 continue
+            session = None
             try:
                 auth_key = await self.client.storage.auth_key() if dc == current_dc else await Auth(self.client, dc, test_mode).create()
                 session = Session(self.client, dc, auth_key, test_mode, is_media=True)
@@ -111,6 +129,12 @@ class ByteStreamer:
                 else:
                     await session.stop()
             except Exception:
+                #----- Don't leave a half-started session running
+                if session is not None and self.client.media_sessions.get(dc) is not session:
+                    try:
+                        await session.stop()
+                    except Exception:
+                        pass
                 continue
 
     #----- Fetch (and cache) Telegram FileId properties for a message
@@ -146,6 +170,8 @@ class ByteStreamer:
         if not stream_id:
             stream_id = secrets.token_hex(8)
 
+        #----- Registry entry + work_load are claimed lazily on first iteration, so a body that is
+        #----- never iterated (HEAD, client gone before the body starts) leaves nothing behind
         now = time.time()
         registry_entry = {
             "stream_id": stream_id,
@@ -164,12 +190,9 @@ class ByteStreamer:
             "part_count": part_count,
             "prefetch": prefetch,
             "meta": meta or {},
-            "load_held": True,
+            "load_held": False,
         }
-
-        ACTIVE_STREAMS[stream_id] = registry_entry
         stream_entry = registry_entry
-        work_loads[client_index] += 1
 
         queue_maxsize = max(1, prefetch)
         q: asyncio.Queue = asyncio.Queue(maxsize=queue_maxsize)
@@ -351,6 +374,12 @@ class ByteStreamer:
                     scheduled_tasks.clear()
 
         async def consumer_generator():
+            now_ts = time.time()
+            stream_entry["start_ts"] = now_ts
+            stream_entry["last_ts"] = now_ts
+            stream_entry["load_held"] = True
+            ACTIVE_STREAMS[stream_id] = stream_entry
+            work_loads[client_index] = work_loads.get(client_index, 0) + 1
             producer_task = asyncio.create_task(producer())
             current_part_idx = 1
             _disconnect_check_counter = 0
@@ -514,22 +543,41 @@ class ByteStreamer:
 
             session = Session(self.client, dc, auth_key, test_mode, is_media=True)
             session.no_updates = True
-            session.timeout = 30 
-            session.sleep_threshold = 60 
+            session.timeout = 30
+            session.sleep_threshold = 60
 
-            await session.start()
+            #----- Only cache a session once it is authorized; a failed one is stopped so the next call retries
+            try:
+                await session.start()
+                if dc != current_dc:
+                    imported = False
+                    for _ in range(6):
+                        try:
+                            exported = await self.client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc))
+                            await session.send(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
+                            imported = True
+                            break
+                        except AuthBytesInvalid:
+                            await asyncio.sleep(0.5)
+                        except OSError:
+                            await asyncio.sleep(1)
+                    if not imported:
+                        raise ConnectionError(f"Media session auth import failed for DC {dc}")
+            except BaseException:
+                try:
+                    await session.stop()
+                except Exception:
+                    pass
+                raise
 
-            if dc != current_dc:
-                for _ in range(6):
-                    try:
-                        exported = await self.client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc))
-                        await session.send(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
-                        break
-                    except AuthBytesInvalid:
-                        await asyncio.sleep(0.5)
-                    except OSError:
-                        await asyncio.sleep(1)
-
+            #----- The prewarm task may have cached one for this DC meanwhile; keep that one
+            existing = self.client.media_sessions.get(dc)
+            if existing:
+                try:
+                    await session.stop()
+                except Exception:
+                    pass
+                return existing
             self.client.media_sessions[dc] = session
             return session
 
@@ -549,6 +597,26 @@ class ByteStreamer:
             await asyncio.sleep(self.CLEAN_INTERVAL)
             self._file_id_cache.clear()
             LOGGER.debug("ByteStreamer: cleared file_id cache")
+
+
+_streamers: Dict = {}
+
+
+#----- Reuse (or lazily create) the one ByteStreamer per Telegram client
+def get_streamer(client: Client, client_index: int = -1) -> ByteStreamer:
+    streamer = _streamers.get(client)
+    if streamer is None:
+        streamer = _streamers[client] = ByteStreamer(client, client_index)
+    return streamer
+
+
+#----- Forget a client's ByteStreamer (client stopped) and cancel its background tasks
+def drop_streamer(client: Client) -> None:
+    streamer = _streamers.pop(client, None)
+    if streamer is not None:
+        if ByteStreamer._instances.get(streamer.client_index) is streamer:
+            ByteStreamer._instances.pop(streamer.client_index, None)
+        streamer.close()
 
 
 #----- Speed test helper (runs independently, on-demand per file)
@@ -574,7 +642,7 @@ async def _speed_test_single_client(
         "error": None,
     }
     try:
-        streamer = ByteStreamer(client)
+        streamer = get_streamer(client, client_index)
         file_id = await streamer.get_file_properties(chat_id, message_id)
 
         media_session = await streamer._get_media_session(file_id)

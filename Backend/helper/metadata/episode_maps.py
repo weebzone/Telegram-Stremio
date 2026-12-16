@@ -38,6 +38,8 @@ ANIBRIDGE_MIN_URL = (
 )
 
 _TTL_SECONDS = 24 * 3600
+#----- After a failed load, serve what we have (possibly empty) instead of re-downloading on every request
+_RETRY_AFTER_SECONDS = 10 * 60
 
 _CACHE_DIR = os.environ.get(
     "EPISODE_MAPS_CACHE",
@@ -65,10 +67,12 @@ class AnimeListEntry:
 _anime_lists: Dict[int, AnimeListEntry] = {}
 _anime_lists_by_imdb: Dict[str, List[AnimeListEntry]] = {}
 _anime_lists_loaded_at: float = 0.0
+_anime_lists_retry_at: float = 0.0
 _anime_lists_lock = asyncio.Lock()
 
 _anibridge: dict = {}
 _anibridge_loaded_at: float = 0.0
+_anibridge_retry_at: float = 0.0
 _anibridge_lock = asyncio.Lock()
 
 _client: Optional[httpx.AsyncClient] = None
@@ -90,12 +94,12 @@ def _ensure_cache_dir() -> None:
         pass
 
 
-def _read_disk(name: str) -> Optional[bytes]:
+def _read_disk(name: str, ignore_ttl: bool = False) -> Optional[bytes]:
     path = os.path.join(_CACHE_DIR, name)
     try:
         if not os.path.isfile(path):
             return None
-        if time.time() - os.path.getmtime(path) > _TTL_SECONDS:
+        if not ignore_ttl and time.time() - os.path.getmtime(path) > _TTL_SECONDS:
             return None
         with open(path, "rb") as f:
             return f.read()
@@ -241,13 +245,27 @@ def _rebuild_imdb_index(parsed: Dict[int, AnimeListEntry]) -> Dict[str, List[Ani
     return index
 
 
+#----- Parse the XML and build the imdb index off the event loop
+def _load_anime_lists(raw: bytes):
+    parsed = _parse_anime_lists_xml(raw)
+    return parsed, (_rebuild_imdb_index(parsed) if parsed else {})
+
+
+def _anime_lists_fresh() -> bool:
+    now = time.time()
+    return bool(_anime_lists and (now - _anime_lists_loaded_at) < _TTL_SECONDS) or now < _anime_lists_retry_at
+
+
 async def ensure_anime_lists() -> Dict[int, AnimeListEntry]:
-    global _anime_lists, _anime_lists_by_imdb, _anime_lists_loaded_at
+    global _anime_lists, _anime_lists_by_imdb, _anime_lists_loaded_at, _anime_lists_retry_at
+    #----- A refresh is already running: serve the (stale) maps instead of queueing behind it
+    if _anime_lists_fresh() or (_anime_lists and _anime_lists_lock.locked()):
+        return _anime_lists
     async with _anime_lists_lock:
-        if _anime_lists and (time.time() - _anime_lists_loaded_at) < _TTL_SECONDS:
+        if _anime_lists_fresh():
             return _anime_lists
 
-        raw = _read_disk("anime-list-master.xml")
+        raw = await asyncio.to_thread(_read_disk, "anime-list-master.xml")
         if raw is None:
             try:
                 client = await _get_client()
@@ -260,17 +278,22 @@ async def ensure_anime_lists() -> Dict[int, AnimeListEntry]:
                     )
             except Exception as e:
                 LOGGER.warning(f"[EP_MAPS] Anime-Lists download failed: {e}")
+            #----- Download failed: fall back to an expired disk copy if nothing is loaded yet
+            if raw is None and not _anime_lists:
+                raw = await asyncio.to_thread(_read_disk, "anime-list-master.xml", True)
 
-        if raw:
-            parsed = _parse_anime_lists_xml(raw)
-            if parsed:
-                _anime_lists = parsed
-                _anime_lists_by_imdb = _rebuild_imdb_index(parsed)
-                _anime_lists_loaded_at = time.time()
-                LOGGER.info(
-                    f"[EP_MAPS] Anime-Lists loaded: {len(parsed)} entries, "
-                    f"{len(_anime_lists_by_imdb)} imdb keys"
-                )
+        parsed, by_imdb = (await asyncio.to_thread(_load_anime_lists, raw)) if raw else ({}, {})
+        if parsed:
+            _anime_lists = parsed
+            _anime_lists_by_imdb = by_imdb
+            _anime_lists_loaded_at = time.time()
+            _anime_lists_retry_at = 0.0
+            LOGGER.info(
+                f"[EP_MAPS] Anime-Lists loaded: {len(parsed)} entries, "
+                f"{len(_anime_lists_by_imdb)} imdb keys"
+            )
+        else:
+            _anime_lists_retry_at = time.time() + _RETRY_AFTER_SECONDS
         return _anime_lists
 
 
@@ -409,14 +432,31 @@ def _descriptor_parts(desc: str) -> Tuple[str, str, Optional[str]]:
     return provider, id_, scope
 
 
+#----- Decompress + parse the anibridge zstd JSON (runs in a worker thread)
+def _decode_anibridge_zst(raw: bytes):
+    try:
+        import zstandard as zstd
+        return json.loads(zstd.ZstdDecompressor().decompress(raw))
+    except Exception:
+        return None
+
+
+def _anibridge_fresh() -> bool:
+    now = time.time()
+    return bool(_anibridge and (now - _anibridge_loaded_at) < _TTL_SECONDS) or now < _anibridge_retry_at
+
+
 async def ensure_anibridge() -> dict:
-    global _anibridge, _anibridge_loaded_at
+    global _anibridge, _anibridge_loaded_at, _anibridge_retry_at
+    #----- A refresh is already running: serve the (stale) maps instead of queueing behind it
+    if _anibridge_fresh() or (_anibridge and _anibridge_lock.locked()):
+        return _anibridge
     async with _anibridge_lock:
-        if _anibridge and (time.time() - _anibridge_loaded_at) < _TTL_SECONDS:
+        if _anibridge_fresh():
             return _anibridge
 
         data = None
-        raw = _read_disk("mappings.json.zst")
+        raw = await asyncio.to_thread(_read_disk, "mappings.json.zst")
         if raw is None:
             try:
                 client = await _get_client()
@@ -428,15 +468,10 @@ async def ensure_anibridge() -> dict:
                 LOGGER.debug(f"[EP_MAPS] anibridge zst download failed: {e}")
 
         if raw:
-            try:
-                import zstandard as zstd
-                dctx = zstd.ZstdDecompressor()
-                data = json.loads(dctx.decompress(raw))
-            except Exception:
-                data = None
+            data = await asyncio.to_thread(_decode_anibridge_zst, raw)
 
         if data is None:
-            raw_json = _read_disk("mappings.min.json")
+            raw_json = await asyncio.to_thread(_read_disk, "mappings.min.json")
             if raw_json is None:
                 try:
                     client = await _get_client()
@@ -449,9 +484,16 @@ async def ensure_anibridge() -> dict:
                         )
                 except Exception as e:
                     LOGGER.warning(f"[EP_MAPS] anibridge JSON download failed: {e}")
-            if raw_json:
+            #----- Both downloads failed: fall back to expired disk copies if nothing is loaded yet
+            if raw_json is None and not _anibridge:
+                stale_zst = await asyncio.to_thread(_read_disk, "mappings.json.zst", True)
+                if stale_zst:
+                    data = await asyncio.to_thread(_decode_anibridge_zst, stale_zst)
+                if data is None:
+                    raw_json = await asyncio.to_thread(_read_disk, "mappings.min.json", True)
+            if raw_json and data is None:
                 try:
-                    data = json.loads(raw_json)
+                    data = await asyncio.to_thread(json.loads, raw_json)
                 except Exception as e:
                     LOGGER.warning(f"[EP_MAPS] anibridge JSON parse failed: {e}")
 
@@ -459,7 +501,10 @@ async def ensure_anibridge() -> dict:
             data.pop("$meta", None)
             _anibridge = data
             _anibridge_loaded_at = time.time()
+            _anibridge_retry_at = 0.0
             LOGGER.info(f"[EP_MAPS] anibridge loaded: {len(data)} source descriptors")
+        else:
+            _anibridge_retry_at = time.time() + _RETRY_AFTER_SECONDS
         return _anibridge
 
 

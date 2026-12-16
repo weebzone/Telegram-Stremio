@@ -4,7 +4,7 @@ from pyrogram import Client
 from pyrogram.errors import FloodWait, InternalServerError
 
 from Backend.config import Telegram
-from Backend.fastapi.routes.stream_routes import _streamer_by_client
+from Backend.helper.custom_dl import drop_streamer
 from Backend.helper.settings_manager import SettingsManager
 from Backend.logger import LOGGER
 from Backend.pyrofork.bot import StreamBot, client_dc_map, multi_clients, work_loads
@@ -92,7 +92,7 @@ async def stop_client(client_id: int) -> None:
     work_loads.pop(client_id, None)
     client_dc_map.pop(client_id, None)
     client_tokens.pop(client_id, None)
-    _streamer_by_client.pop(client, None)
+    drop_streamer(client)
 
     if client:
         try:

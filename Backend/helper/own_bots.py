@@ -106,11 +106,11 @@ async def _start_pool(bots: list) -> dict:
 
 
 async def _stop(pool: dict) -> None:
-    from Backend.fastapi.routes.stream_routes import _streamer_by_client
+    from Backend.helper.custom_dl import drop_streamer
     for idx, client in pool.items():
         work_loads.pop(idx, None)
         client_dc_map.pop(idx, None)
-        _streamer_by_client.pop(client, None)
+        drop_streamer(client)
         try:
             await client.stop()
         except Exception as e:
