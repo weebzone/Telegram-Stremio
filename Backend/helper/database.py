@@ -38,6 +38,16 @@ META_PROJECTION = {"telegram": 0, "seasons": 0}
 _EMPTY_METADATA = {"imdb_id": None, "release_year": None, "rating": None, "genres": [], "cast": []}
 
 
+#----- Iterate a collection without holding a cursor across slow awaits (CursorNotFound on big
+#----- libraries): snapshot matching _ids first, then load docs in small batches
+async def iter_docs_snapshot(collection, query: dict, projection: Optional[dict] = None, batch: int = 100):
+    ids = [d["_id"] for d in await collection.find(query, {"_id": 1}).to_list(None)]
+    for start in range(0, len(ids), batch):
+        docs = await collection.find({"_id": {"$in": ids[start:start + batch]}}, projection).to_list(None)
+        for doc in docs:
+            yield doc
+
+
 def invalidate_webdav_cache() -> None:
     module = sys.modules.get("Backend.helper.webdav_fs")
     fs = getattr(module, "fs", None)
@@ -381,11 +391,15 @@ class Database:
         )
 
     async def approve_payment(self, user_id: int) -> Optional[dict]:
-        user = await self.get_user(user_id)
-        if not user or "pending_payment" not in user:
+        #----- Claim the pending payment atomically: a second approver finds nothing and gets None
+        user = await self.dbs["tracking"]["users"].find_one_and_update(
+            {"_id": user_id, "pending_payment": {"$exists": True}},
+            {"$unset": {"pending_payment": ""}},
+        )
+        if not user:
             return None
 
-        duration = user["pending_payment"]["duration"]
+        duration = (user.get("pending_payment") or {}).get("duration") or 0
         
         #----- Calculate new expiry
         current_expiry = user.get("subscription_expiry")
@@ -397,10 +411,7 @@ class Database:
 
         await self.dbs["tracking"]["users"].update_one(
             {"_id": user_id},
-            {
-                "$set": {"subscription_expiry": new_expiry, "subscription_status": "active"},
-                "$unset": {"pending_payment": ""}
-            }
+            {"$set": {"subscription_expiry": new_expiry, "subscription_status": "active"}}
         )
         return await self.get_user(user_id)
 
@@ -2229,6 +2240,16 @@ class Database:
                                 return f"{title} S{s_num:02d}E{e_num:02d}"
 
         return None
+
+    #----- Whether an exact quality id is stored in any storage DB (movie or episode file)
+    async def stream_id_exists(self, stream_id_hash: str) -> bool:
+        for i in range(1, self.current_db_index + 1):
+            db = self.dbs[f"storage_{i}"]
+            if await db["movie"].find_one({"telegram.id": stream_id_hash}, {"_id": 1}):
+                return True
+            if await db["tv"].find_one({"seasons.episodes.telegram.id": stream_id_hash}, {"_id": 1}):
+                return True
+        return False
 
     @_invalidates_webdav
     async def delete_media_by_stream_id(self, stream_id_hash: str, delete_file: bool = False) -> bool:

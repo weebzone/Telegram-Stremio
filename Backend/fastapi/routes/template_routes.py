@@ -7,7 +7,9 @@ from fastapi.templating import Jinja2Templates
 
 from Backend import StartTime, __version__, db
 from Backend.config import Telegram
-from Backend.fastapi.security.credentials import get_current_user, is_authenticated, require_auth, revoke_session, verify_credentials
+from Backend.fastapi.security.credentials import (
+    CHANGE_PASSWORD_URL, get_current_user, is_authenticated, require_auth, revoke_session, uses_default_password, verify_credentials,
+)
 from Backend.fastapi.themes import get_all_themes, get_theme, theme_key
 from Backend.helper.analytics import client_ip_from, get_activity_overview
 from Backend.helper.bounded import BoundedDict
@@ -67,7 +69,7 @@ async def login_post(request: Request, username: str = Form(...), password: str 
         request.session["authenticated"] = True
         request.session["username"] = username
         request.session["sid"] = secrets.token_urlsafe(16)
-        return RedirectResponse(url="/", status_code=302)
+        return RedirectResponse(url=CHANGE_PASSWORD_URL if uses_default_password() else "/", status_code=302)
     _FAILED_LOGINS[ip] = fails + [now]
     ctx = _base_context(request)
     ctx["error"] = "Invalid credentials"
@@ -268,5 +270,6 @@ async def settings_page(request: Request, _: bool = Depends(require_auth)):
         "settings": settings,
         "userbot_configured": botmod.Userbot is not None,
         "formatter_presets": PRESETS,
+        "must_change_password": uses_default_password(),
     })
     return templates.TemplateResponse("settings.html", ctx)

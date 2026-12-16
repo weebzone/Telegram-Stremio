@@ -1,6 +1,7 @@
 import asyncio
 import re
 import time
+from collections import deque
 from typing import Dict, List, Optional
 
 import PTN
@@ -39,6 +40,26 @@ _search_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SEARCHES)
 _channel_semaphore = asyncio.Semaphore(MAX_CONCURRENT_CHANNELS)
 _userbot_session_dead = False
 _chat_title_cache = BoundedDict(500)
+
+#----- FloodWait: short waits are slept once inline, longer ones pause Userbot search until they pass
+FLOOD_INLINE_MAX = 5
+_search_flood_until = 0.0
+
+
+def _flood_active() -> bool:
+    return time.time() < _search_flood_until
+
+
+async def _handle_flood_wait(e: FloodWait, where: str, retried: bool) -> bool:
+    global _search_flood_until
+    wait = int(getattr(e, "value", 0) or 0)
+    if wait <= FLOOD_INLINE_MAX and not retried:
+        LOGGER.warning(f"[USERBOT] FloodWait {wait}s for {where}: retrying once")
+        await asyncio.sleep(wait)
+        return True
+    _search_flood_until = max(_search_flood_until, time.time() + wait)
+    LOGGER.warning(f"[USERBOT] FloodWait {wait}s for {where}: search paused until it passes")
+    return False
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _MULTIPART_RE = re.compile(r"(?:part|cd|disc|disk)[s._-]*\d+(?=\.\w+$)", re.IGNORECASE)
@@ -354,13 +375,19 @@ async def _search_channel(
 ) -> List[Dict]:
     global _userbot_session_dead
 
+    if _flood_active():
+        return []
+
     async with _channel_semaphore:
         results: List[Dict] = []
         split_groups: Dict[str, dict] = {}
         seen_msg_ids: set = set()
+        retried = False
 
-        for msg_filter in (enums.MessagesFilter.VIDEO, enums.MessagesFilter.DOCUMENT):
-            if len(results) >= MAX_RESULTS_PER_CHAT:
+        pending = deque((enums.MessagesFilter.VIDEO, enums.MessagesFilter.DOCUMENT))
+        while pending:
+            msg_filter = pending.popleft()
+            if len(results) >= MAX_RESULTS_PER_CHAT or _flood_active():
                 break
             try:
                 async for message in client.search_messages(
@@ -439,14 +466,17 @@ async def _search_channel(
                         break
 
             except FloodWait as e:
-                LOGGER.warning(f"[USERBOT] FloodWait for {chat_title}: sleeping {e.value}s")
-                await asyncio.sleep(e.value)
-            except (ChatAdminRequired, ChannelPrivate, PeerIdInvalid, UserNotParticipant, RPCError) as e:
-                LOGGER.warning(f"[USERBOT] Cannot access channel {chat_title} ({chat_id}): {e}")
-                break
+                if not await _handle_flood_wait(e, chat_title, retried):
+                    break
+                retried = True
+                pending.appendleft(msg_filter)
+            #----- Session errors are RPCError subclasses: they must be caught first
             except (AuthKeyUnregistered, SessionRevoked) as e:
                 LOGGER.error(f"[USERBOT] Session invalid ({type(e).__name__}): {e}")
                 _userbot_session_dead = True
+                break
+            except (ChatAdminRequired, ChannelPrivate, PeerIdInvalid, UserNotParticipant, RPCError) as e:
+                LOGGER.warning(f"[USERBOT] Cannot access channel {chat_title} ({chat_id}): {e}")
                 break
             except Exception as e:
                 LOGGER.warning(f"[USERBOT] Unexpected error searching {chat_title} ({chat_id}): {e}")
@@ -563,7 +593,7 @@ async def _run_global_search(
 
         all_results: List[Dict] = []
         for attempt_idx, search_query in enumerate(query_candidates):
-            if _userbot_session_dead:
+            if _userbot_session_dead or _flood_active():
                 break
 
             LOGGER.info(
@@ -608,15 +638,18 @@ async def _run_true_global_search(
         seen_msg_ids: set = set()
 
         for attempt_idx, search_query in enumerate(query_candidates):
-            if _userbot_session_dead:
+            if _userbot_session_dead or _flood_active():
                 break
 
             LOGGER.info(
                 f"[USERBOT] True global search attempt {attempt_idx + 1}/{len(query_candidates)}: '{search_query}'"
             )
 
-            for msg_filter in (enums.MessagesFilter.VIDEO, enums.MessagesFilter.DOCUMENT):
-                if len(all_results) + len(split_groups) >= MAX_RESULTS:
+            retried = False
+            pending = deque((enums.MessagesFilter.VIDEO, enums.MessagesFilter.DOCUMENT))
+            while pending:
+                msg_filter = pending.popleft()
+                if len(all_results) + len(split_groups) >= MAX_RESULTS or _flood_active():
                     break
                 try:
                     async for message in botmod.Userbot.search_global(
@@ -707,8 +740,10 @@ async def _run_true_global_search(
                             break
 
                 except FloodWait as e:
-                    LOGGER.warning(f"[USERBOT] FloodWait on true global: sleeping {e.value}s")
-                    await asyncio.sleep(e.value)
+                    if not await _handle_flood_wait(e, "true global search", retried):
+                        break
+                    retried = True
+                    pending.appendleft(msg_filter)
                 except (AuthKeyUnregistered, SessionRevoked) as e:
                     LOGGER.error(f"[USERBOT] Session invalid ({type(e).__name__}): {e}")
                     _userbot_session_dead = True

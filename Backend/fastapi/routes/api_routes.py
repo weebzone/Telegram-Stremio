@@ -18,6 +18,7 @@ import Backend
 from Backend import StartTime, __version__, db
 from Backend.fastapi.routes.stream_routes import _streamer_by_client
 from Backend.fastapi.routes.stremio_routes import invalidate_membership_cache
+from Backend.fastapi.security.credentials import DEFAULT_PW_DETAIL, uses_default_password
 from Backend.helper.analytics import get_activity_overview
 from Backend.helper.auto_catalog import (
     get_auto_catalog_settings,
@@ -1812,6 +1813,11 @@ async def get_settings_api() -> dict:
 
 
 async def update_settings_api(payload: dict) -> dict:
+
+    #----- While the default "admin" password is in use, a save must replace it
+    new_pw = str(payload.get("admin_password") or "").strip()
+    if uses_default_password() and (not new_pw or new_pw == "admin"):
+        raise HTTPException(status_code=403, detail=DEFAULT_PW_DETAIL)
 
     #----- Empty password string means leave it unchanged
     if "admin_password" in payload and not str(payload["admin_password"]).strip():

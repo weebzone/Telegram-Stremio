@@ -221,6 +221,15 @@
     </div>
 
     <!-- ── Authentication ──────────────────────────────────────────────── -->
+    {% if must_change_password %}
+    <div id="default-password-notice" class="settings-card" style="border:1px solid var(--danger)">
+        <h2><i class="fa-solid fa-triangle-exclamation"></i> Change the default admin password</h2>
+        <p style="color:var(--text-sec);margin:0">
+            This panel still uses the default password <b>admin</b>. Set a new Admin Password below and save
+            before the rest of the panel unlocks.
+        </p>
+    </div>
+    {% endif %}
     <div class="settings-card">
         <h2><i class="fa-solid fa-shield-halved"></i> Admin Authentication</h2>
         <div class="grid-2">
@@ -1781,6 +1790,10 @@ async function saveSettings() {
 
         if (res.ok) {
             showToast('Settings saved successfully!', 'success', 'Saved');
+            {% if must_change_password %}
+            // Default password replaced: the rest of the panel is unlocked now
+            if (payload.admin_password) { window.location.href = '/'; return; }
+            {% endif %}
 
             // Show reinit notices
             const reinit = data.reinit || {};

@@ -454,10 +454,10 @@ async function saveConfig() {
         const res = await fetch('addon-config', {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg)
         });
-        if (!res.ok) throw new Error();
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '');
         state.textContent = 'Saved! Re-install the addon to apply changes.';
     } catch (e) {
-        state.textContent = 'Could not save. Please try again.';
+        state.textContent = e.message ? 'Could not save: ' + e.message : 'Could not save. Please try again.';
     } finally {
         btn.disabled = false;
     }

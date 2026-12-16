@@ -28,6 +28,7 @@ from Backend.helper.global_search import global_search, is_global_search_enabled
 from Backend.helper.metadata.providers.cinemeta import get_detail, get_season
 from Backend.helper.metadata import resolve_cover_url, COMBINED_SEASON, COMBINED_EPISODE_BASE, tmdb_api_key, get_tmdb_client, format_tmdb_image
 from Backend.helper.database import convert_objectid_to_str
+from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.split_files import parse_combined_episodes, combined_name_key
 from Backend.helper.settings_manager import SettingsManager
 from Backend.helper.visibility import token_can_view
@@ -454,8 +455,30 @@ GENRES = [
 #----- Rebinds gradient covers and app-served /thumb paths to the current hosts.
 def _abs_media_url(value: str) -> str:
     value = resolve_cover_url(value)
+    #----- tmpfiles.org links (old thumbnail uploads) expire after ~1 h: treat as missing
+    if "tmpfiles.org/" in value:
+        return ""
     idx = value.find("/thumb/")
     return f"{SettingsManager.current().base_url}{value[idx:]}" if idx != -1 else value
+
+
+#----- Episode artwork; a dead tmpfiles.org thumb falls back to this app's /thumb of the episode file
+async def _episode_thumbnail(episode: dict) -> str:
+    value = episode.get("episode_backdrop") or episode.get("thumbnail") or ""
+    if "tmpfiles.org/" not in value:
+        return _abs_media_url(value)
+    base_url = SettingsManager.current().base_url
+    for q in episode.get("telegram") or []:
+        try:
+            decoded = await decode_string(q.get("id"))
+            first = (decoded.get("parts") or [decoded])[0]
+            if decoded.get("global") or first.get("chat_id") is None:
+                continue
+            thumb_id = await encode_string({"chat_id": first["chat_id"], "msg_id": first["msg_id"]})
+            return f"{base_url}/thumb/{thumb_id}" if base_url else ""
+        except Exception:
+            continue
+    return ""
 
 
 BETTERPOSTER_DEFAULT = "https://btttr.cc/poster/imdb/poster-default/{imdb_id}.jpg"
@@ -1819,9 +1842,8 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
                         or "No description available for this episode yet."
                     ),
                     "released": episode.get("released") or episode.get("episode_released") or yesterday,
-                    "thumbnail": _abs_media_url(
-                        episode.get("episode_backdrop") or episode.get("thumbnail")
-                    ) or "https://raw.githubusercontent.com/weebzone/Colab-Tools/refs/heads/main/no_episode_backdrop.png",
+                    "thumbnail": await _episode_thumbnail(episode)
+                    or "https://raw.githubusercontent.com/weebzone/Colab-Tools/refs/heads/main/no_episode_backdrop.png",
                     "imdb_id": episode.get("imdb_id") or media.get("imdb_id") or ("" if parsed.get("is_tmdb") or parsed["is_kitsu"] else id),
                 })
         meta_obj["videos"] = videos
@@ -1840,6 +1862,10 @@ async def get_subtitles(token: str, media_type: str, id: str, extra: Optional[st
         season = int(parts[1]) if len(parts) > 1 else None
         episode = int(parts[2]) if len(parts) > 2 else None
     except (ValueError, IndexError):
+        return {"subtitles": []}
+
+    #----- Same visibility rule as streams/meta: hidden titles keep their subtitles hidden
+    if not await _title_allowed(imdb_id=imdb_id, token_data=token_data, media_type=media_type):
         return {"subtitles": []}
 
     db_media_type = "tv" if media_type == "series" else "movie"
@@ -2401,12 +2427,40 @@ async def get_addon_config(token: str):
     return {"config": doc.get("config") or {}, "catalogs": await _addon_catalogs_for_token(doc), "own_bots": own_bots.addon_view(doc)}
 
 
+#----- Changing addon config / own bots needs a token that is still allowed to stream.
+#----- Reading config and turning own bots off stay open (harmless, and lets expired users clean up).
+async def _active_token_doc(token: str) -> dict:
+    try:
+        token_data = await verify_token(token)
+    except HTTPException:
+        raise HTTPException(status_code=404, detail="Invalid token")
+    if token_data.get("subscription_expired"):
+        raise HTTPException(status_code=403, detail="Subscription expired")
+    if token_data.get("limit_exceeded"):
+        raise HTTPException(status_code=403, detail="Usage limit reached")
+    return token_data
+
+
+#----- Each own-bots verify may start up to 10 bot clients: cap attempts per token
+_OWN_BOTS_WINDOW = 600
+_OWN_BOTS_MAX = 5
+_own_bots_attempts = BoundedDict(2000)
+
+
+def _own_bots_rate_limited(token: str) -> bool:
+    now = time.time()
+    recent = [t for t in _own_bots_attempts.get(token, []) if now - t < _OWN_BOTS_WINDOW]
+    if len(recent) >= _OWN_BOTS_MAX:
+        _own_bots_attempts[token] = recent
+        return True
+    _own_bots_attempts[token] = recent + [now]
+    return False
+
+
 #----- Persist this token's addon config (public, used by configure page)
 @router.post("/{token}/addon-config")
 async def save_addon_config(token: str, payload: dict):
-    doc = await db.get_api_token(token)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Invalid token")
+    doc = await _active_token_doc(token)
     valid_q = {"480p", "720p", "1080p", "4K"}
     config = {
         "quality_sort": "asc" if payload.get("quality_sort") == "asc" else "desc",
@@ -2421,9 +2475,9 @@ async def save_addon_config(token: str, payload: dict):
 
 @router.post("/{token}/own-bots")
 async def save_own_bots(token: str, payload: dict):
-    doc = await db.get_api_token(token)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Invalid token")
+    doc = await _active_token_doc(token)
+    if _own_bots_rate_limited(token):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again in a few minutes.")
     try:
         return await own_bots.verify(doc, payload.get("channel"), payload.get("keep") or [], payload.get("add") or [])
     except ValueError as e:

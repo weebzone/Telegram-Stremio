@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import httpx
 
+from Backend.helper.database import iter_docs_snapshot
 from Backend.helper.metadata import tmdb_api_key
 from Backend.helper.bounded import BoundedDict
 from Backend.logger import LOGGER
@@ -418,8 +419,8 @@ async def _iter_all_media(db, *, force_refresh: bool = False):
             continue
 
         for collection_name in ["movie", "tv"]:
-            cursor = db.dbs[db_key][collection_name].find({"tmdb_id": {"$exists": True, "$ne": None}})
-            async for doc in cursor:
+            #----- Snapshot ids first: TMDB calls between docs would time out a live cursor
+            async for doc in iter_docs_snapshot(db.dbs[db_key][collection_name], {"tmdb_id": {"$exists": True, "$ne": None}}):
                 doc["db_index"] = db_index
                 doc["media_type"] = "tv" if collection_name == "tv" else "movie"
                 if not force_refresh and _is_already_synced(doc):

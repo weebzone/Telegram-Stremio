@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 
 from pyrogram.errors import FloodWait, ChannelPrivate, ChatAdminRequired
 
-from Backend.helper.database import invalidate_webdav_cache
+from Backend.helper.database import invalidate_webdav_cache, iter_docs_snapshot
 from Backend.logger import LOGGER
 from Backend.helper.encrypt import encode_string, decode_string
 from Backend.helper.manual_add import stamp_caption_with_id
@@ -45,6 +45,34 @@ def _fmt_elapsed(seconds: float) -> str:
     if m:
         return f"{m}m {s}s"
     return f"{s}s"
+
+
+#----- Channel ids inside a stored quality id: single file, split parts or zip ({"parts": [...], "zip": true})
+def _chat_ids_of(decoded) -> set:
+    if not isinstance(decoded, dict):
+        return set()
+    if "parts" in decoded:
+        return {int(p["chat_id"]) for p in decoded.get("parts") or [] if isinstance(p, dict) and p.get("chat_id") is not None}
+    return {int(decoded["chat_id"])} if decoded.get("chat_id") is not None else set()
+
+
+async def _id_in_channel(stream_id, channel_int: int) -> bool:
+    if not stream_id:
+        return False
+    try:
+        return channel_int in _chat_ids_of(await decode_string(stream_id))
+    except Exception:
+        return False
+
+
+#----- Newest-first sort key for a stored quality id (highest Telegram msg_id; unknown = oldest)
+async def _id_recency(stream_id) -> int:
+    try:
+        decoded = await decode_string(stream_id)
+        parts = decoded.get("parts") if "parts" in decoded else [decoded]
+        return max(int(p["msg_id"]) for p in parts)
+    except Exception:
+        return -1
 
 
 class ScanManager:
@@ -405,32 +433,37 @@ class ScanManager:
         return True
 
     async def _probe_last_message_id(self, client, chat_id: int):
+        #----- Silent probe (no push to subscribers), always deleted right after sending
         probe = None
         try:
-            probe = await client.send_message(chat_id, SCAN_PROBE_TEXT)
-        except FloodWait as e:
-            LOGGER.info(f"[ScanManager] FloodWait {e.value}s during probe — sleeping…")
-            await asyncio.sleep(e.value)
             try:
-                probe = await client.send_message(chat_id, SCAN_PROBE_TEXT)
-            except Exception as ex:
-                LOGGER.warning(f"[ScanManager] Probe send failed for {chat_id}: {ex}")
-                return None
+                probe = await client.send_message(chat_id, SCAN_PROBE_TEXT, disable_notification=True)
+            except FloodWait as e:
+                LOGGER.info(f"[ScanManager] FloodWait {e.value}s during probe — sleeping…")
+                await asyncio.sleep(e.value)
+                probe = await client.send_message(chat_id, SCAN_PROBE_TEXT, disable_notification=True)
         except Exception as e:
             LOGGER.warning(f"[ScanManager] Could not send probe to {chat_id}: {e}")
             return None
+        finally:
+            if probe is not None:
+                try:
+                    await client.delete_messages(chat_id, probe.id)
+                except Exception as e:
+                    LOGGER.warning(f"[ScanManager] Could not delete probe message {probe.id} in {chat_id}: {e}")
+        return getattr(probe, "id", None)
 
-        last_id = getattr(probe, "id", None)
-        try:
-            await client.delete_messages(chat_id, probe.id)
-        except Exception as e:
-            LOGGER.warning(
-                f"[ScanManager] Could not delete probe message "
-                f"{getattr(probe, 'id', None)} in {chat_id}: {e}"
-            )
-        return last_id
-
+    #----- One bad message must not abort the whole batch (gather) and with it the scan
     async def _process_message(self, client, message, chat_id: int) -> None:
+        try:
+            await self._handle_message(client, message, chat_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            LOGGER.error(f"[ScanManager] Failed to process msg {getattr(message, 'id', '?')} in {chat_id}: {e}")
+            self.state["counters"]["errors"] += 1
+
+    async def _handle_message(self, client, message, chat_id: int) -> None:
         s = self.state
         db = self._db
 
@@ -538,18 +571,15 @@ class ScanManager:
             if storage is None:
                 continue
 
-            async for movie in storage["movie"].find({}):
+            #----- Snapshot ids first (writes between docs would time out a live cursor)
+            async for movie in iter_docs_snapshot(storage["movie"], {}):
                 remaining = []
                 changed = False
                 for q in movie.get("telegram", []):
-                    try:
-                        decoded = await decode_string(q["id"])
-                        if int(decoded["chat_id"]) == channel_int:
-                            purged += 1
-                            changed = True
-                            continue
-                    except Exception:
-                        pass
+                    if await _id_in_channel(q.get("id"), channel_int):
+                        purged += 1
+                        changed = True
+                        continue
                     remaining.append(q)
                 if changed:
                     if remaining:
@@ -558,20 +588,16 @@ class ScanManager:
                     else:
                         await storage["movie"].delete_one({"_id": movie["_id"]})
 
-            async for tv in storage["tv"].find({}):
+            async for tv in iter_docs_snapshot(storage["tv"], {}):
                 tv_changed = False
                 for season in tv.get("seasons", []):
                     for episode in season.get("episodes", []):
                         remaining = []
                         for q in episode.get("telegram", []):
-                            try:
-                                decoded = await decode_string(q["id"])
-                                if int(decoded["chat_id"]) == channel_int:
-                                    purged += 1
-                                    tv_changed = True
-                                    continue
-                            except Exception:
-                                pass
+                            if await _id_in_channel(q.get("id"), channel_int):
+                                purged += 1
+                                tv_changed = True
+                                continue
                             remaining.append(q)
                         episode["telegram"] = remaining
                     season["episodes"] = [ep for ep in season["episodes"] if ep.get("telegram")]
@@ -934,7 +960,7 @@ class DuplicateManager:
                 if storage is None:
                     continue
 
-                async for movie in storage["movie"].find({}):
+                async for movie in iter_docs_snapshot(storage["movie"], {}, {"title": 1, "release_year": 1, "telegram": 1}):
                     if self._cancel:
                         break
                     s["scanned"] += 1
@@ -942,7 +968,7 @@ class DuplicateManager:
                     label = f"{movie.get('title') or 'Unknown'}{f' ({year})' if year else ''}"
                     gid = self._collect(movie.get("telegram", []), label, "movie", gid)
 
-                async for show in storage["tv"].find({}):
+                async for show in iter_docs_snapshot(storage["tv"], {}, {"title": 1, "seasons": 1}):
                     if self._cancel:
                         break
                     s["scanned"] += 1
@@ -974,11 +1000,10 @@ class DuplicateManager:
 
             ids: List[str] = []
             if delete_all:
-                for g in self.state.get("groups", []):
-                    ids.extend(e["id"] for e in g.get("entries", [])[:-1])
+                ids = [e["id"] for g in self.state.get("groups", []) for e in g.get("entries", [])]
             elif stream_ids:
                 ids = list(stream_ids)
-            ids = [h for h in ids if h]
+            ids = await self._spare_newest(ids)
             if not ids:
                 return {"ok": False, "message": "No duplicates selected to remove.", "purged": 0}
 
@@ -990,6 +1015,16 @@ class DuplicateManager:
             self._purge_task = asyncio.create_task(self._run_purge(ids))
             return {"ok": True, "message": f"Removing {len(ids)} duplicate(s)…",
                     "total": len(ids), "status": self.get_status()}
+
+    #----- Never remove a whole group: the newest entry (highest msg_id) of a fully selected group stays
+    async def _spare_newest(self, ids: List[str]) -> List[str]:
+        selected = {h for h in ids if h}
+        for g in self.state.get("groups", []):
+            group_ids = [e["id"] for e in g.get("entries", []) if e.get("id")]
+            if group_ids and all(h in selected for h in group_ids):
+                ranked = [(await _id_recency(h), h) for h in group_ids]
+                selected.discard(max(ranked)[1])
+        return [h for h in dict.fromkeys(ids) if h in selected]
 
     async def _run_purge(self, ids: List[str]) -> None:
         db = self._db

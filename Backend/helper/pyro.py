@@ -111,19 +111,6 @@ async def upload_bytes_to_host(data: bytes, filename: str = "thumb.jpg") -> Opti
                     return link
         except Exception:
             pass
-        try:
-            resp = await http.post(
-                "https://tmpfiles.org/api/v1/upload",
-                files={"file": (filename, data, "image/jpeg")},
-            )
-            if resp.status_code == 200:
-                url = ((((resp.json() or {}).get("data") or {}).get("url")) or "").strip()
-                if url.startswith("http"):
-                    if "tmpfiles.org/" in url and "/dl/" not in url:
-                        url = url.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
-                    return url
-        except Exception:
-            pass
     return None
 
 
@@ -141,10 +128,15 @@ async def upload_message_thumb_to_host(client, message) -> Optional[str]:
         return None
 
 
+#----- Thumbnails are served by this app's /thumb/{id} (private, never expires).
+#----- A public image host is used only when no base_url is configured.
 async def resolve_video_thumb_url(client, message, encoded: str) -> str:
     if not message_has_thumb(message):
         return ""
     fallback = f"/thumb/{encoded}"
+    base_url = SettingsManager.current().base_url
+    if base_url:
+        return f"{base_url}{fallback}"
     if client:
         try:
             url = await upload_message_thumb_to_host(client, message)

@@ -308,8 +308,8 @@ async def stream_handler(request: Request, token: str, id: str, name: str, token
     if not isinstance(decoded, dict):
         raise HTTPException(status_code=400, detail="Invalid stream id")
 
-    #----- Signed links (issued by the addon) always pass; unsigned ones only for library channel files
-    if not verify_stream_sig(token, id, request.query_params.get("sig")) and not unsigned_id_allowed(decoded):
+    #----- Signed links (issued by the addon) always pass; unsigned ones only for ids stored in the library
+    if not verify_stream_sig(token, id, request.query_params.get("sig")) and not await unsigned_id_allowed(id, decoded):
         raise HTTPException(status_code=403, detail="Invalid or missing stream signature")
 
     if not decoded.get("global") and own_bots.active(token_data):
