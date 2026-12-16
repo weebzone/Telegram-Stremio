@@ -47,6 +47,7 @@ _client: Optional[httpx.AsyncClient] = None
 _client_lock = asyncio.Lock()
 _token: Optional[str] = None
 _token_expires: float = 0.0
+_token_key: Optional[str] = None
 
 
 def tvdb_api_key() -> str:
@@ -65,10 +66,15 @@ async def _get_client() -> httpx.AsyncClient:
 
 
 async def _ensure_token() -> Optional[str]:
-    global _token, _token_expires
+    global _token, _token_expires, _token_key
     key = tvdb_api_key()
     if not key:
         return None
+    #----- Token (and results fetched with it) belong to the key that made it
+    if _token_key is not None and key != _token_key:
+        _token, _token_expires = None, 0.0
+        TVDB_CACHE.clear()
+    _token_key = key
     now = time.time()
     if _token and now < _token_expires - 60:
         return _token

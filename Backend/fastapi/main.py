@@ -1,4 +1,7 @@
 import asyncio
+import html
+import json
+import re
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -139,6 +142,7 @@ from Backend.fastapi.routes.template_routes import (
     tools_page,
 )
 from Backend.fastapi.security.credentials import require_auth
+from Backend.helper.stream_sig import sign_stream
 from Backend.pyrofork.bot import work_loads_summary
 
 templates = Jinja2Templates(directory="Backend/fastapi/templates")
@@ -153,7 +157,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -264,8 +268,14 @@ async def service_worker():
 async def public_status():
     return {"status": "ok", "version": __version__}
 
+_OPEN_ID_RE = re.compile(r"[A-Za-z0-9:._-]{1,100}")
+
+
 @app.get("/open/{app_name}/{media_type}/{content_id}", response_class=HTMLResponse)
 async def open_in_app(app_name: str, media_type: str, content_id: str):
+    #----- Only plain addon ids (tt123, tmdb:movie:1, kitsu:1, tg123); anything else is rejected
+    if not _OPEN_ID_RE.fullmatch(content_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid content id")
     stremio_type = "series" if media_type in ("series", "tv") else "movie"
     web = f"https://web.stremio.com/#/detail/{stremio_type}/{content_id}/{content_id}"
     schemes = {
@@ -274,17 +284,17 @@ async def open_in_app(app_name: str, media_type: str, content_id: str):
     }
     scheme = schemes.get(app_name, schemes["stremio"])
     label = "Nuvio" if app_name == "nuvio" else "Stremio"
-    html = f"""<!doctype html><html><head><meta charset="utf-8">
+    page = f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Opening {label}…</title>
 <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;text-align:center}}a{{color:#60a5fa}}.b{{display:inline-block;margin-top:16px;padding:12px 22px;background:#3b82f6;color:#fff;border-radius:12px;text-decoration:none;font-weight:700}}</style>
 </head><body><div><h2>Opening in {label}…</h2>
 <p>If nothing happens, use the buttons below.</p>
-<a class="b" href="{scheme}">Open {label}</a><br>
-<a class="b" style="background:#334155" href="{web}">Open Stremio Web</a></div>
-<script>setTimeout(function(){{window.location.href="{scheme}";}},200);</script>
+<a class="b" href="{html.escape(scheme)}">Open {label}</a><br>
+<a class="b" style="background:#334155" href="{html.escape(web)}">Open Stremio Web</a></div>
+<script>setTimeout(function(){{window.location.href={json.dumps(scheme)};}},200);</script>
 </body></html>"""
-    return HTMLResponse(html)
+    return HTMLResponse(page)
 
 
 #----- Protected routes (authentication required)
@@ -377,6 +387,11 @@ async def admin_system_stats(_: bool = Depends(require_auth)):
 @app.post("/api/admin/clear-cache")
 async def clear_cache(_: bool = Depends(require_auth)):
     return await clear_cache_api()
+
+#----- Sign a /dl link for the admin "copy stream link" button
+@app.get("/api/admin/stream-sig")
+async def admin_stream_sig(token: str = Query(..., max_length=200), id: str = Query(..., max_length=4000), _: bool = Depends(require_auth)):
+    return {"sig": sign_stream(token, id)}
 
 @app.get("/api/admin/dead-links")
 async def get_dead_links(_: bool = Depends(require_auth)):
@@ -881,7 +896,7 @@ async def tools_duplicates_purge(payload: dict | None = None, _: bool = Depends(
 async def auth_exception_handler(request: Request, exc):
     # API / stream / WebDAV clients must receive a real 401, not an HTML login redirect.
     path = request.url.path or ""
-    if path.startswith(("/webdav", "/dl/", "/sub/", "/stremio/", "/api/", "/thumb/")):
+    if path.startswith(("/webdav", "/dl/", "/sub/", "/stremio/", "/api/", "/thumb/", "/stream/")):
         from fastapi.responses import JSONResponse
         detail = getattr(exc, "detail", "Unauthorized")
         headers = {}

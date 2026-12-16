@@ -1035,8 +1035,13 @@ async def apply_media_rescan_api(request: Request, tmdb_id: str | int, db_index:
 
     episode_refresher = None
     if media_type == "tv":
+        #----- Same show: a provider miss keeps current episode data; a different show starts clean
+        keep_existing = not db._metadata_identity_changed(current_doc, metadata)
+
         async def episode_refresher(doc: dict) -> list:
-            return await refresh_episode_metadata(doc, doc.get("imdb_id"), metadata.get("tmdb_id"))
+            return await refresh_episode_metadata(
+                doc, doc.get("imdb_id"), metadata.get("tmdb_id"), keep_existing=keep_existing,
+            )
 
     updated_doc = await db.replace_media_metadata(
         media_type=media_type,

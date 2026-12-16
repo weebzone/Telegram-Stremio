@@ -22,6 +22,10 @@ _COLLECTIONS = {
 }
 
 _ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+_OID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+
+#----- Collections whose _id is a Mongo ObjectId (created by insert_one without an _id)
+_OBJECTID_COLLECTIONS = {"custom_catalogs", "sub_plans", "api_tokens"}
 
 
 def _jsonify(obj):
@@ -36,26 +40,73 @@ def _jsonify(obj):
     return obj
 
 
-def _revive(obj):
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if k == "_id" and isinstance(v, str) and len(v) == 24:
-                try:
-                    out[k] = ObjectId(v)
-                    continue
-                except Exception:
-                    pass
-            out[k] = _revive(v)
-        return out
-    if isinstance(obj, list):
-        return [_revive(x) for x in obj]
-    if isinstance(obj, str) and _ISO_RE.match(obj):
+#----- Only datetime-ish keys are turned back into datetimes (not any ISO-looking string)
+def _is_datetime_key(key) -> bool:
+    k = str(key).lower()
+    return (k.endswith(("_at", "_on", "expiry", "date")) or k.startswith("last_"))
+
+
+def _revive_value(key, v):
+    if isinstance(v, dict):
+        return {k: _revive_value(k, x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_revive_value(key, x) for x in v]
+    if isinstance(v, str) and _is_datetime_key(key) and _ISO_RE.match(v):
         try:
-            return datetime.fromisoformat(obj.replace("Z", ""))
+            return datetime.fromisoformat(v.replace("Z", ""))
         except Exception:
-            return obj
-    return obj
+            return v
+    return v
+
+
+#----- Revive one exported document; the top-level _id becomes an ObjectId only for
+#----- collections that use ObjectIds and only when it is a valid 24-hex id
+def _revive(doc: dict, coll: str = "") -> dict:
+    out = {}
+    for k, v in doc.items():
+        if k == "_id" and coll in _OBJECTID_COLLECTIONS and isinstance(v, str) and _OID_RE.match(v):
+            out[k] = ObjectId(v)
+        else:
+            out[k] = _revive_value(k, v)
+    return out
+
+
+#----- Revive and validate every section before anything is written
+def _prepare_sections(payload: dict) -> dict:
+    prepared = {}
+    for label, coll in _COLLECTIONS.items():
+        section = payload.get(label)
+        if not isinstance(section, list):
+            continue
+        docs = [_revive(d, coll) for d in section if isinstance(d, dict)]
+        seen = set()
+        for d in docs:
+            if "_id" not in d:
+                continue
+            key = repr(d["_id"])
+            if key in seen:
+                raise ValueError(f"Backup section '{label}' has a duplicate _id ({d['_id']}).")
+            seen.add(key)
+        prepared[label] = (coll, docs)
+    return prepared
+
+
+#----- Replace a collection's contents; on any failure put the previous docs back
+async def _replace_collection(collection, docs: list) -> None:
+    previous = await collection.find({}).to_list(None)
+    try:
+        await collection.delete_many({})
+        if docs:
+            await collection.insert_many(docs)
+    except Exception:
+        LOGGER.exception("[BACKUP] Import failed; restoring previous contents")
+        try:
+            await collection.delete_many({})
+            if previous:
+                await collection.insert_many(previous)
+        except Exception:
+            LOGGER.exception("[BACKUP] Restoring previous contents failed")
+        raise
 
 
 async def export_config() -> dict:
@@ -76,6 +127,7 @@ async def import_config(payload: dict) -> dict:
         raise ValueError("This doesn't look like a Telegram-Stremio backup file.")
 
     result = {}
+    prepared = _prepare_sections(payload)
 
     #----- Settings: apply via SettingsManager.update so extra databases connect
     #----- and multi-token clients start (password/secret are preserved).
@@ -88,16 +140,9 @@ async def import_config(payload: dict) -> dict:
             if reinit:
                 result["reinit"] = reinit
 
-    #----- Collections: replace with the backup's contents
-    for label, coll in _COLLECTIONS.items():
-        section = payload.get(label)
-        if not isinstance(section, list):
-            continue
-        docs = [_revive(d) for d in section if isinstance(d, dict)]
-        collection = db.dbs["tracking"][coll]
-        await collection.delete_many({})
-        if docs:
-            await collection.insert_many(docs)
+    #----- Collections: replace with the backup's contents (previous contents restored on failure)
+    for label, (coll, docs) in prepared.items():
+        await _replace_collection(db.dbs["tracking"][coll], docs)
         result[label] = f"{len(docs)} restored"
 
     LOGGER.info(f"[BACKUP] Config restored: {result}")

@@ -14,6 +14,7 @@ from fastapi.responses import Response as PlainResponse
 from fastapi.responses import StreamingResponse
 
 from Backend import db
+from Backend.fastapi.security.credentials import require_auth
 from Backend.fastapi.security.tokens import verify_token
 from Backend.helper.bounded import BoundedDict
 from Backend.helper.analytics import client_ip_from, record_stream_start
@@ -23,6 +24,7 @@ from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS, ByteStreame
 from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.pyro import get_thumb_download_target
 from Backend.helper.settings_manager import SettingsManager
+from Backend.helper.stream_sig import unsigned_id_allowed, verify_stream_sig
 from Backend.helper.utils import track_usage
 from Backend.helper.virtual_dl import resolve_virtual_parts, virtual_stream_generator
 from Backend.helper.zip_stream import resolve_zip_entry
@@ -256,9 +258,20 @@ _SUBTITLE_MIME = {
 }
 
 
+#----- verify_token only annotates expiry/limits; byte routes must refuse them
+def _enforce_token_access(token_data: dict) -> None:
+    if not token_data:
+        return
+    if token_data.get("subscription_expired"):
+        raise HTTPException(status_code=403, detail="Subscription expired")
+    if token_data.get("limit_exceeded"):
+        raise HTTPException(status_code=403, detail=f"{str(token_data['limit_exceeded']).capitalize()} data limit reached")
+
+
 #----- Serve a subtitle file fully in-memory (files are small)
 @router.get("/sub/{token}/{id}/{name}")
 async def subtitle_handler(token: str, id: str, name: str, token_data: dict = Depends(verify_token)):
+    _enforce_token_access(token_data)
     try:
         decoded = await decode_string(id)
         chat_id = int(f"-100{decoded['chat_id']}")
@@ -290,7 +303,17 @@ async def subtitle_handler(token: str, id: str, name: str, token_data: dict = De
 @router.get("/dl/{token}/{id}/{name}")
 @router.head("/dl/{token}/{id}/{name}")
 async def stream_handler(request: Request, token: str, id: str, name: str, token_data: dict = Depends(verify_token)):
-    decoded = await decode_string(id)
+    _enforce_token_access(token_data)
+    try:
+        decoded = await decode_string(id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid stream id")
+    if not isinstance(decoded, dict):
+        raise HTTPException(status_code=400, detail="Invalid stream id")
+
+    #----- Signed links (issued by the addon) always pass; unsigned ones only for library channel files
+    if not verify_stream_sig(token, id, request.query_params.get("sig")) and not unsigned_id_allowed(decoded):
+        raise HTTPException(status_code=403, detail="Invalid or missing stream signature")
 
     if not decoded.get("global") and own_bots.active(token_data):
         try:
@@ -679,7 +702,7 @@ async def db_zip_media_streamer(request: Request, parts_payload: list, token: st
 
 #----- Live and recent stream telemetry, pruning stale active entries
 @router.get("/stream/stats")
-async def get_stream_stats():
+async def get_stream_stats(_: bool = Depends(require_auth)):
     now = time.time()
     PRUNE_SECONDS = 3
     INACTIVE_TIMEOUT = 15
@@ -752,7 +775,7 @@ async def get_stream_stats():
 
 #----- Detailed telemetry for a single stream id
 @router.get("/stream/stats/{stream_id}")
-async def get_stream_detail(stream_id: str):
+async def get_stream_detail(stream_id: str, _: bool = Depends(require_auth)):
     info = ACTIVE_STREAMS.get(stream_id)
     if info:
         return JSONResponse(make_json_safe(info))

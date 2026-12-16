@@ -19,6 +19,7 @@ from Backend.helper.metadata.common import (
     TMDB_SEARCH_CACHE,
     TMDB_THRESHOLD,
     cached_call,
+    clear_tmdb_caches,
     format_runtime,
     format_tmdb_image,
     score_candidate,
@@ -45,6 +46,9 @@ def get_tmdb_client() -> aioTMDb:
     global _tmdb_client, _tmdb_client_key
     current_key = tmdb_api_key()
     if _tmdb_client is None or _tmdb_client_key != current_key:
+        #----- Results fetched with the old key (often failures) must not outlive it
+        if _tmdb_client_key is not None:
+            clear_tmdb_caches()
         _tmdb_client = aioTMDb(key=current_key, language="en-US", region="US")
         _tmdb_client_key = current_key
     return _tmdb_client

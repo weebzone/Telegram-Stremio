@@ -1180,13 +1180,20 @@
         }
 
         const encodedName = encodeURIComponent(fileName || 'stream');
-        const url = `${base}/dl/${token}/${qualityId}/${encodedName}`;
+        const baseUrl = `${base}/dl/${token}/${qualityId}/${encodedName}`;
 
-        navigator.clipboard.writeText(url).then(() => {
-            showSuccessMessage('Stream link copied to clipboard!');
-        }).catch(() => {
-            prompt('Copy this stream link:', url);
-        });
+        //----- /dl links need a server signature (unsigned ones only work for library channels)
+        fetch(`/api/admin/stream-sig?token=${encodeURIComponent(token)}&id=${encodeURIComponent(qualityId)}`)
+            .then(res => res.ok ? res.json() : null)
+            .catch(() => null)
+            .then(data => {
+                const url = data && data.sig ? `${baseUrl}?sig=${data.sig}` : baseUrl;
+                return navigator.clipboard.writeText(url).then(() => {
+                    showSuccessMessage('Stream link copied to clipboard!');
+                }).catch(() => {
+                    prompt('Copy this stream link:', url);
+                });
+            });
     }
 
     function getCopylinkToken() {

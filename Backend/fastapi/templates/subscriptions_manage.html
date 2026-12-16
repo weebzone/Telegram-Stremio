@@ -281,6 +281,7 @@
 
 <script>
     let allUsers = [];
+    let allPlans = [];
     let subPage = 1;
 
     function formatExpiry(expiryValue) {
@@ -296,6 +297,22 @@
             hour: '2-digit',
             minute: '2-digit'
         });
+    }
+
+    //----- Escape any user/plan value before it goes into innerHTML
+    function escapeHtml(value) {
+        return String(value ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
+    //----- Telegram ids are numeric; anything else is dropped so it can't reach inline JS
+    function safeUserId(id) {
+        const n = Number(id);
+        return Number.isFinite(n) ? n : 0;
     }
 
     function getUserDisplayName(u) {
@@ -330,6 +347,7 @@
 
             const data = await res.json();
             const plans = data.data || data.plans || [];
+            allPlans = plans;
 
             if (!plans.length) {
                 container.innerHTML = `
@@ -342,14 +360,14 @@
                 return;
             }
 
-            container.innerHTML = plans.map(p => `
+            container.innerHTML = plans.map((p, idx) => `
                 <div class="plan-card p-5">
                     <div class="plan-actions absolute right-4 top-4 flex gap-2">
-                        <button onclick="openPlanModal('${p._id}', ${p.days}, ${p.price}, '${p.currency || 'INR'}')"
+                        <button onclick="editPlanAt(${idx})"
                             class="glass-btn rounded-full w-9 h-9 flex items-center justify-center" title="Edit plan">
                             <i class="fas fa-pen text-sm"></i>
                         </button>
-                        <button onclick="deletePlan('${p._id}')"
+                        <button onclick="deletePlanAt(${idx})"
                             class="glass-btn glass-btn-danger rounded-full w-9 h-9 flex items-center justify-center" title="Delete plan">
                             <i class="fas fa-trash text-sm"></i>
                         </button>
@@ -362,9 +380,9 @@
                         </div>
 
                         <div class="min-w-0">
-                            <div class="text-sm font-semibold section-muted">${p.days} Days Plan</div>
-                            <div class="mt-1 text-3xl font-semibold section-title tracking-tight">${currencySymbol(p.currency)}${p.price}</div>
-                    <div class="text-xs text-soft mt-0.5">${(p.currency || 'INR').toUpperCase()}</div>
+                            <div class="text-sm font-semibold section-muted">${escapeHtml(p.days)} Days Plan</div>
+                            <div class="mt-1 text-3xl font-semibold section-title tracking-tight">${escapeHtml(currencySymbol(p.currency))}${escapeHtml(p.price)}</div>
+                    <div class="text-xs text-soft mt-0.5">${escapeHtml(String(p.currency || 'INR').toUpperCase())}</div>
                             <div class="mt-3 inline-flex items-center gap-2 text-xs font-semibold rounded-full px-3 py-1"
                                  style="background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--text-sec); border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);">
                                 <i class="fas fa-bolt" style="color: var(--accent);"></i>
@@ -382,6 +400,17 @@
                 </div>
             `;
         }
+    }
+
+    //----- Plan buttons pass only the list index; values come from allPlans
+    function editPlanAt(idx) {
+        const p = allPlans[idx];
+        if (p) openPlanModal(String(p._id ?? ''), p.days, p.price, p.currency || 'INR');
+    }
+
+    function deletePlanAt(idx) {
+        const p = allPlans[idx];
+        if (p) deletePlan(String(p._id ?? ''));
     }
 
     function currencySymbol(code) {
@@ -421,7 +450,7 @@
         };
 
         try {
-            const res = await fetch(id ? `/api/admin/subscriptions/plans/${id}` : '/api/admin/subscriptions/plans', {
+            const res = await fetch(id ? `/api/admin/subscriptions/plans/${encodeURIComponent(id)}` : '/api/admin/subscriptions/plans', {
                 method: id ? 'PUT' : 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
@@ -441,7 +470,7 @@
         if (!confirm('Delete this plan?')) return;
 
         try {
-            const res = await fetch(`/api/admin/subscriptions/plans/${id}`, { method: 'DELETE' });
+            const res = await fetch(`/api/admin/subscriptions/plans/${encodeURIComponent(id)}`, { method: 'DELETE' });
             if (!res.ok) throw new Error('Failed');
             fetchPlans();
         } catch (err) {
@@ -478,33 +507,33 @@
 
         tbody.innerHTML = slice.map(u => {
             const expiry = formatExpiry(u.subscription_expiry);
-            const name = getUserDisplayName(u);
-            const safeName = name.replace(/'/g, "\\'");
+            const name = escapeHtml(getUserDisplayName(u));
+            const uid = safeUserId(u._id);
             const statusBadge = getStatusBadge(u.subscription_status);
 
             return `
                 <tr>
                     <td class="px-6 py-4">
                         <div class="font-semibold section-title flex items-center gap-2 flex-wrap">${name} ${getAdminBadge(u)}</div>
-                        <div class="text-xs text-soft mt-1">ID: ${u._id}</div>
+                        <div class="text-xs text-soft mt-1">ID: ${escapeHtml(u._id)}</div>
                     </td>
                     <td class="px-6 py-4 text-center">${statusBadge}</td>
-                    <td class="px-6 py-4 text-center text-sm section-title">${expiry}</td>
+                    <td class="px-6 py-4 text-center text-sm section-title">${escapeHtml(expiry)}</td>
                     <td class="px-6 py-4">
                         <div class="flex justify-end gap-2 flex-wrap">
-                            <button onclick="openUserModal(${u._id}, '${safeName}', 'extend')"
+                            <button onclick="openUserModal(${uid}, 'extend')"
                                 class="action-chip glass-btn-success">
                                 Extend
                             </button>
-                            <button onclick="openUserModal(${u._id}, '${safeName}', 'reduce')"
+                            <button onclick="openUserModal(${uid}, 'reduce')"
                                 class="action-chip glass-btn-warning">
                                 Reduce
                             </button>
-                            <button onclick="openUserModal(${u._id}, '${safeName}', 'delete')"
+                            <button onclick="openUserModal(${uid}, 'delete')"
                                 class="action-chip glass-btn-danger">
                                 Revoke
                             </button>
-                            <button onclick="removeSubscriber(${u._id})"
+                            <button onclick="removeSubscriber(${uid})"
                                 class="action-chip glass-btn" title="Delete from list">
                                 Remove
                             </button>
@@ -529,8 +558,8 @@
 
         mobileWrap.innerHTML = slice.map(u => {
             const expiry = formatExpiry(u.subscription_expiry);
-            const name = getUserDisplayName(u);
-            const safeName = name.replace(/'/g, "\\'");
+            const name = escapeHtml(getUserDisplayName(u));
+            const uid = safeUserId(u._id);
             const statusBadge = getStatusBadge(u.subscription_status);
 
             return `
@@ -538,7 +567,7 @@
                     <div class="flex items-start justify-between gap-3 mb-3">
                         <div class="min-w-0">
                             <div class="font-semibold section-title break-words flex items-center gap-2 flex-wrap">${name} ${getAdminBadge(u)}</div>
-                            <div class="text-xs text-soft mt-1 break-all">ID: ${u._id}</div>
+                            <div class="text-xs text-soft mt-1 break-all">ID: ${escapeHtml(u._id)}</div>
                         </div>
                         <div class="shrink-0">${statusBadge}</div>
                     </div>
@@ -547,25 +576,25 @@
                         <div class="rounded-2xl px-4 py-3"
                              style="background: color-mix(in srgb, var(--bg) 55%, transparent); border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);">
                             <div class="text-[11px] uppercase tracking-[0.14em] text-soft font-semibold mb-1">Expiry</div>
-                            <div class="text-sm font-semibold section-title">${expiry}</div>
+                            <div class="text-sm font-semibold section-title">${escapeHtml(expiry)}</div>
                         </div>
                     </div>
 
                     <div class="grid grid-cols-3 gap-2">
-                        <button onclick="openUserModal(${u._id}, '${safeName}', 'extend')"
+                        <button onclick="openUserModal(${uid}, 'extend')"
                             class="action-chip glass-btn-success w-full">
                             Extend
                         </button>
-                        <button onclick="openUserModal(${u._id}, '${safeName}', 'reduce')"
+                        <button onclick="openUserModal(${uid}, 'reduce')"
                             class="action-chip glass-btn-warning w-full">
                             Reduce
                         </button>
-                        <button onclick="openUserModal(${u._id}, '${safeName}', 'delete')"
+                        <button onclick="openUserModal(${uid}, 'delete')"
                             class="action-chip glass-btn-danger w-full">
                             Revoke
                         </button>
                     </div>
-                    <button onclick="removeSubscriber(${u._id})"
+                    <button onclick="removeSubscriber(${uid})"
                         class="action-chip glass-btn w-full mt-2">
                         Remove from list
                     </button>
@@ -657,7 +686,10 @@
         }
     }
 
-    function openUserModal(userId, userName, action) {
+    function openUserModal(userId, action) {
+        //----- Name is looked up from the loaded list and escaped, never passed through inline JS
+        const user = allUsers.find(u => safeUserId(u._id) === userId);
+        const userName = escapeHtml(user ? getUserDisplayName(user) : `User ${userId}`);
         document.getElementById('manage-user-id').value = userId;
         document.getElementById('manage-action').value = action;
 

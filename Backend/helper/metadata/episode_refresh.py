@@ -90,19 +90,27 @@ async def _resolve(
         resolved[(s_num, e_num)] = merged
 
 
-def _apply(episode: dict, s_num, e_num, fields: Optional[EpisodeFields], fallback_image: str) -> dict:
+#----- keep_existing: a field the providers did not return keeps the episode's current value
+#----- (same-show rescan, provider timeout/miss); generic fallbacks only fill empty fields.
+#----- Without it (identity changed) old values belong to another show and are replaced.
+def _apply(episode: dict, s_num, e_num, fields: Optional[EpisodeFields], fallback_image: str,
+           keep_existing: bool = False) -> dict:
     updated = dict(episode)
     fields = fields or {}
+
+    def _existing(key: str):
+        return episode.get(key) if keep_existing else None
+
     if _is_combined(s_num, e_num):
         title = f"Season {e_num - COMBINED_EPISODE_BASE} Combined"
     elif s_num is not None and e_num is not None:
-        title = fields.get("title") or f"S{s_num:02d}E{e_num:02d}"
+        title = fields.get("title") or _existing("title") or f"S{s_num:02d}E{e_num:02d}"
     else:
-        title = fields.get("title") or str(episode.get("episode_number") or "")
+        title = fields.get("title") or _existing("title") or str(episode.get("episode_number") or "")
     updated["title"] = title
-    updated["overview"] = fields.get("plot") or ""
-    updated["released"] = str(fields.get("released") or "")
-    updated["episode_backdrop"] = fields.get("image") or fallback_image
+    updated["overview"] = fields.get("plot") or _existing("overview") or ""
+    updated["released"] = str(fields.get("released") or _existing("released") or "")
+    updated["episode_backdrop"] = fields.get("image") or _existing("episode_backdrop") or fallback_image
     return updated
 
 
@@ -115,6 +123,7 @@ async def refresh_episode_metadata(
     tmdb_season_fetch: Optional[TmdbSeasonFetch] = None,
     tmdb_enabled: Optional[bool] = None,
     timeout: float = REFRESH_TIMEOUT,
+    keep_existing: bool = False,
 ) -> List[dict]:
     seasons = doc.get("seasons") or []
     keys = _episode_keys(seasons)
@@ -134,7 +143,7 @@ async def refresh_episode_metadata(
             task.add_done_callback(lambda t: t.cancelled() or t.exception())
             LOGGER.warning(
                 f"Rescan: episode metadata refresh for '{doc.get('title')}' timed out after {timeout}s; "
-                f"{len(keys) - len(resolved)} of {len(keys)} episodes use generic fallback"
+                f"{len(keys) - len(resolved)} of {len(keys)} episodes keep existing or generic values"
             )
         elif task.exception() is not None:
             LOGGER.warning(f"Rescan: episode metadata refresh failed for '{doc.get('title')}': {task.exception()}")
@@ -157,6 +166,7 @@ async def refresh_episode_metadata(
                 episode, s_num, _as_int(episode.get("episode_number")),
                 snapshot.get((s_num, _as_int(episode.get("episode_number")))),
                 fallback_image,
+                keep_existing,
             )
             for episode in season.get("episodes") or []
         ]

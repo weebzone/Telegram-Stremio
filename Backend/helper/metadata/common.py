@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from difflib import SequenceMatcher
 from typing import Any, Dict, Optional
 from urllib.parse import quote
@@ -44,9 +45,33 @@ _SYMBOL_STRIP_RE = re.compile(r"[&.\-:]+")
 _HTML_RE = re.compile(r"<[^>]+>")
 
 
+#----- Cache entries are (timestamp, value). Providers swallow errors and return None/{}/[],
+#----- so "empty" results expire after NEGATIVE_TTL (a timeout or 429 is retried later);
+#----- real results live POSITIVE_TTL (metadata rarely changes; BoundedDict also caps size).
+NEGATIVE_TTL = 600
+POSITIVE_TTL = 24 * 3600
+
+
+def _is_empty_result(value) -> bool:
+    return value is None or (isinstance(value, (dict, list, tuple, set, str)) and not value)
+
+
+def _cache_get(store: dict, key):
+    entry = store.get(key)
+    if not isinstance(entry, tuple) or len(entry) != 2:
+        return False, None
+    ts, value = entry
+    ttl = NEGATIVE_TTL if _is_empty_result(value) else POSITIVE_TTL
+    if time.monotonic() - ts >= ttl:
+        store.pop(key, None)
+        return False, None
+    return True, value
+
+
 async def cached_call(store: dict, key, ns: str, producer):
-    if key in store:
-        return store[key]
+    hit, value = _cache_get(store, key)
+    if hit:
+        return value
     flight_key = (ns, key)
     fut = _INFLIGHT.get(flight_key)
     if fut is not None:
@@ -61,11 +86,17 @@ async def cached_call(store: dict, key, ns: str, producer):
             fut.set_exception(e)
             fut.exception()
         raise
-    store[key] = result
+    store[key] = (time.monotonic(), result)
     _INFLIGHT.pop(flight_key, None)
     if not fut.done():
         fut.set_result(result)
     return result
+
+
+#----- Drop TMDB-derived entries (called when the TMDB API key changes)
+def clear_tmdb_caches() -> None:
+    for store in (TMDB_SEARCH_CACHE, TMDB_DETAILS_CACHE, EPISODE_CACHE, ALT_TITLES_CACHE):
+        store.clear()
 
 
 def strip_html(text: str) -> str:

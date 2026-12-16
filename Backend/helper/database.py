@@ -1395,8 +1395,20 @@ class Database:
         status: Optional[dict] = None
     ) -> Optional[ObjectId]:
 
+        #----- A malformed metadata dict is logged and skipped instead of raising into the caller
+        try:
+            media = await self._build_media_schema(metadata_info, channel, msg_id, size, name, raw_size)
+        except (KeyError, TypeError, ValueError, ValidationError) as e:
+            LOGGER.exception(f"insert_media: invalid metadata for msg {msg_id} in {channel}: {e!r}")
+            return None
+        if isinstance(media, MovieSchema):
+            return await self.update_movie(media, status)
+        return await self.update_tv_show(media, status)
+
+    async def _build_media_schema(self, metadata_info: dict, channel: int, msg_id: int, size: str, name: str, raw_size: int = 0):
         group_key = metadata_info.get("group_key")
         part_number = metadata_info.get("part_number")
+        quality = metadata_info.get("quality") or "HD"
 
         if group_key:
             part = {
@@ -1408,7 +1420,7 @@ class Database:
             archive = "zip" if str(group_key).endswith(".zip") else None
             part_id, part_size = await self._build_part_id_and_size([part], archive)
             quality_detail = QualityDetail(
-                quality=metadata_info['quality'],
+                quality=quality,
                 id=part_id,
                 name=name,
                 size=part_size,
@@ -1417,7 +1429,7 @@ class Database:
             )
         else:
             quality_detail = QualityDetail(
-                quality=metadata_info['quality'],
+                quality=quality,
                 id=metadata_info['encoded_string'],
                 name=name,
                 size=size,
@@ -1431,72 +1443,59 @@ class Database:
             except (TypeError, ValueError):
                 return None
 
-        kitsu_id = _as_int(metadata_info.get("kitsu_id"))
-        absolute_episode = _as_int(metadata_info.get("absolute_episode"))
+        #----- "2021", "2021-05-01", 2021 -> 2021; "N/A", "", None -> None
+        def _as_year(val):
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+            return _as_int(str(val).strip()[:4]) if val not in (None, "") else None
+
+        def _as_float(val):
+            try:
+                return float(val) if val not in (None, "") else None
+            except (TypeError, ValueError):
+                return None
+
+        common = dict(
+            tmdb_id=metadata_info.get('tmdb_id'),
+            imdb_id=metadata_info.get('imdb_id'),
+            kitsu_id=_as_int(metadata_info.get("kitsu_id")),
+            db_index=self.current_db_index,
+            title=metadata_info['title'],
+            title_english=metadata_info.get('title_english') or None,
+            original_title=metadata_info.get('original_title') or None,
+            genres=metadata_info.get('genres'),
+            description=metadata_info.get('description'),
+            rating=_as_float(metadata_info.get('rate')),
+            release_year=_as_year(metadata_info.get('year')),
+            release_year_end=_as_year(metadata_info.get('year_end')),
+            poster=metadata_info.get('poster'),
+            backdrop=metadata_info.get('backdrop'),
+            logo=metadata_info.get('logo'),
+            cast=metadata_info.get('cast'),
+            runtime=metadata_info.get('runtime'),
+            media_type=metadata_info['media_type'],
+            is_anime=metadata_info.get('is_anime', False),
+            original_language=metadata_info.get('original_language'),
+            origin_country=metadata_info.get('origin_country', []) or [],
+        )
 
         if metadata_info['media_type'] == "movie":
-            media = MovieSchema(
-                tmdb_id=metadata_info['tmdb_id'],
-                imdb_id=metadata_info['imdb_id'],
-                kitsu_id=kitsu_id,
-                db_index=self.current_db_index,
-                title=metadata_info['title'],
-                title_english=metadata_info.get('title_english') or None,
-                original_title=metadata_info.get('original_title') or None,
-                genres=metadata_info['genres'],
-                description=metadata_info['description'],
-                rating=metadata_info['rate'],
-                release_year=metadata_info['year'] if isinstance(metadata_info.get('year'), int) else (int(str(metadata_info.get('year'))[:4]) if metadata_info.get('year') else None),
-                release_year_end=metadata_info.get('year_end') or None,
-                poster=metadata_info['poster'],
-                backdrop=metadata_info['backdrop'],
-                logo=metadata_info['logo'],
-                cast=metadata_info['cast'],
-                runtime=metadata_info['runtime'],
-                media_type=metadata_info['media_type'],
-                is_anime=metadata_info.get('is_anime', False),
-                original_language=metadata_info.get('original_language'),
-                origin_country=metadata_info.get('origin_country', []) or [],
-                telegram=[quality_detail]
-            )
-            return await self.update_movie(media, status)
-        else:
-            tv_show = TVShowSchema(
-                tmdb_id=metadata_info['tmdb_id'],
-                imdb_id=metadata_info['imdb_id'],
-                kitsu_id=kitsu_id,
-                db_index=self.current_db_index,
-                title=metadata_info['title'],
-                title_english=metadata_info.get('title_english') or None,
-                original_title=metadata_info.get('original_title') or None,
-                genres=metadata_info['genres'],
-                description=metadata_info['description'],
-                rating=metadata_info['rate'],
-                release_year=metadata_info['year'] if isinstance(metadata_info.get('year'), int) else (int(str(metadata_info.get('year'))[:4]) if metadata_info.get('year') else None),
-                release_year_end=metadata_info.get('year_end') or None,
-                poster=metadata_info['poster'],
-                backdrop=metadata_info['backdrop'],
-                logo=metadata_info['logo'],
-                cast=metadata_info['cast'],
-                runtime=metadata_info['runtime'],
-                media_type=metadata_info['media_type'],
-                is_anime=metadata_info.get('is_anime', False),
-                original_language=metadata_info.get('original_language'),
-                origin_country=metadata_info.get('origin_country', []) or [],
-                seasons=[Season(
-                    season_number=metadata_info['season_number'],
-                    episodes=[Episode(
-                        episode_number=metadata_info['episode_number'],
-                        title=metadata_info['episode_title'],
-                        episode_backdrop=metadata_info['episode_backdrop'],
-                        overview=metadata_info['episode_overview'],
-                        released=metadata_info['episode_released'],
-                        absolute_episode=absolute_episode,
-                        telegram=[quality_detail]
-                    )]
+            return MovieSchema(**common, telegram=[quality_detail])
+        return TVShowSchema(
+            **common,
+            seasons=[Season(
+                season_number=metadata_info['season_number'],
+                episodes=[Episode(
+                    episode_number=metadata_info['episode_number'],
+                    title=metadata_info.get('episode_title') or f"S{int(metadata_info['season_number']):02d}E{int(metadata_info['episode_number']):02d}",
+                    episode_backdrop=metadata_info.get('episode_backdrop'),
+                    overview=metadata_info.get('episode_overview'),
+                    released=metadata_info.get('episode_released'),
+                    absolute_episode=_as_int(metadata_info.get("absolute_episode")),
+                    telegram=[quality_detail]
                 )]
-            )
-            return await self.update_tv_show(tv_show, status)
+            )]
+        )
 
     async def _delete_split_part(self, part: dict) -> None:
         try:
@@ -1677,6 +1676,7 @@ class Database:
                 LOGGER.error(f"Error moving movie to {current_db_key}: {e}")
                 if any(keyword in str(e).lower() for keyword in ["storage", "quota"]):
                     return await self._handle_storage_error(self.update_movie, movie_data, total_storage_dbs=total_storage_dbs)
+            existing_movie["db_index"] = existing_db_index
 
         try:
             await self.dbs[existing_db_key]["movie"].replace_one({"_id": movie_id}, existing_movie)
@@ -1782,7 +1782,9 @@ class Database:
                 LOGGER.error(f"Error moving TV show to {current_db_key}: {e}")
                 if any(keyword in str(e).lower() for keyword in ["storage", "quota"]):
                     return await self._handle_storage_error(self.update_tv_show, tv_show_data, total_storage_dbs=total_storage_dbs)
-            return tv_id
+            #----- Move failed: keep the new episode by saving where the show already lives
+            LOGGER.warning(f"Could not move TV show {tmdb_id} to {current_db_key}; saving in {existing_db_key}.")
+            existing_tv["db_index"] = existing_db_index
 
         try:
             await self.dbs[existing_db_key]["tv"].replace_one({"_id": tv_id}, existing_tv)

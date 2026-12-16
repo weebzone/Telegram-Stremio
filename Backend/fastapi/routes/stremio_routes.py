@@ -33,6 +33,7 @@ from Backend.helper.settings_manager import SettingsManager
 from Backend.helper.visibility import token_can_view
 from Backend.helper.stream_formatter import format_stream
 from Backend.helper.subtitles import get_subtitles_for, stremio_subtitle_entries
+from Backend.helper.stream_sig import with_sig
 from Backend.logger import LOGGER
 from Backend.pyrofork.bot import StreamBot, get_streambot_url
 
@@ -1901,7 +1902,7 @@ def _streams_from_global_results(token: str, global_results: list) -> list:
                                is_split=is_split, parts=r.get("part_count", 0), channel=r.get("source_chat"))
         if custom:
             stream_name, stream_title = custom
-        url = f"{SettingsManager.current().base_url}/dl/{token}/{r['token']}/{quote(r['title'])}"
+        url = with_sig(f"{SettingsManager.current().base_url}/dl/{token}/{r['token']}/{quote(r['title'])}", token, r['token'])
         if cf_enabled():
             cf_url = cf_stream_url(token, r['token'], quote(r['title']))
             if SettingsManager.current().cf_stream_mode == "cloudflare":
@@ -2191,10 +2192,10 @@ async def get_streams(
                 )
 
                 sort_name = stream_name
-                original_url = f"{SettingsManager.current().base_url}/dl/{token}/{quality.get('id')}/video.mkv"
+                original_url = with_sig(f"{SettingsManager.current().base_url}/dl/{token}/{quality.get('id')}/video.mkv", token, quality.get('id'))
                 proxy_url = build_proxy_url(original_url)
                 if via:
-                    cf_url = f"{original_url}?via=cf" if via != "bots" else None
+                    cf_url = f"{original_url}&via=cf" if via != "bots" else None
                     cf_only = via == "cloudflare"
                 else:
                     cf_url = cf_stream_url(token, quality.get('id'), "video.mkv") if cf_enabled() else None
