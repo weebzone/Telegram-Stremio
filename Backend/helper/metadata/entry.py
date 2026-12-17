@@ -36,6 +36,7 @@ from Backend.helper.metadata.resolvers import (
     resolve_series,
 )
 from Backend.helper.settings_manager import SettingsManager
+from Backend.helper.skip_reasons import describe_search, set_reason
 from Backend.helper.split_files import parse_combined_episodes, parse_split_info, strip_part_suffix
 from Backend.logger import LOGGER
 
@@ -69,9 +70,16 @@ async def metadata(
     season_hint: int = None,
     video_height: int | None = None,
     video_width: int | None = None,
+    skip_info: dict | None = None,
+    force_episode: tuple | None = None,
+    allow_untitled: bool = False,
 ) -> dict | None:
+    #----- skip_info (optional dict) is filled with {"code", "label", "detail"} whenever None is returned.
+    #----- force_episode=(season, episode) overrides the parsed numbers; allow_untitled lets an explicit
+    #----- override_id resolve a file whose name has no usable title (admin "Fix with ID").
     if is_multipart_video(filename):
         LOGGER.info(f"Skipping {filename}: split video file not meant to be combined in Stremio")
+        set_reason(skip_info, "split_part", filename)
         return None
 
     split_info = parse_split_info(filename)
@@ -82,13 +90,18 @@ async def metadata(
         parsed = parse_media_name(parse_target)
     except Exception as e:
         LOGGER.error(f"Parsing failed for {filename}: {e}\n{traceback.format_exc()}")
+        set_reason(skip_info, "parse_error", str(e))
         return None
 
     combined = parse_combined_episodes(parse_target)
 
+    if force_episode:
+        combined = None
+
     excess = parsed.get("excess")
-    if not combined and excess and any("combined" in item.lower() for item in excess):
+    if not combined and not force_episode and excess and any("combined" in item.lower() for item in excess):
         LOGGER.info(f"Skipping {filename}: contains 'combined'")
+        set_reason(skip_info, "combined", filename)
         return None
 
     title = parsed.get("title")
@@ -96,6 +109,9 @@ async def metadata(
     episode = parsed.get("episode")
     year = parsed.get("year")
     quality = parsed.get("quality")
+
+    if force_episode:
+        season, episode = int(force_episode[0]), int(force_episode[1])
 
     if season_hint is not None and episode and not season and not isinstance(episode, list):
         season = season_hint
@@ -111,6 +127,7 @@ async def metadata(
         season, episode = combined["season"], combined["start"] or 1
     elif isinstance(season, list) or isinstance(episode, list):
         LOGGER.warning(f"Invalid season/episode format for {filename}: {parsed}")
+        set_reason(skip_info, "bad_episode", f"season={season}, episode={episode}")
         return None
     elif season and not episode:
         combined = {"season": season, "start": None, "end": None}
@@ -134,8 +151,11 @@ async def metadata(
     if not quality:
         quality = quality_from_dimensions(video_height, video_width) or "HD"
         LOGGER.info(f"No resolution in {filename}; using quality {quality}")
+    if not title and allow_untitled and override_id:
+        title = "manual"
     if not title:
         LOGGER.info(f"No title parsed from: {filename} (parsed={parsed})")
+        set_reason(skip_info, "no_title", filename)
         return None
 
     if absolute and episode is not None:
@@ -207,9 +227,16 @@ async def metadata(
             result["part_number"] = part_number
         if result:
             ensure_media_ids(result, seed=str(result.get("title") or ""))
+        else:
+            searched = describe_search(title, year, season, episode, tv=is_tv, absolute=absolute)
+            if default_id:
+                set_reason(skip_info, "id_not_found", f"{default_id} for {searched}")
+            else:
+                set_reason(skip_info, "no_match", searched)
         return result
     except Exception as e:
         LOGGER.error(f"Error while fetching metadata for {filename}: {e}\n{traceback.format_exc()}")
+        set_reason(skip_info, "lookup_error", f"{type(e).__name__}: {e}")
         return None
 
 

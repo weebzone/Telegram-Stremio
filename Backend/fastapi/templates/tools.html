@@ -96,6 +96,18 @@
     background: var(--bg);
 }
 .dead-list { display: flex; flex-direction: column; gap: 0.4rem; max-height: 320px; overflow-y: auto; }
+.lq-badge {
+    display: inline-flex; align-items: center; gap: 0.25rem;
+    font-size: 0.65rem; font-weight: 700; letter-spacing: 0.03em;
+    padding: 0.05rem 0.45rem; border-radius: 9999px;
+    background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger);
+}
+.lq-input {
+    background: color-mix(in srgb, var(--bg) 60%, transparent); border: 1px solid var(--border);
+    border-radius: 0.75rem; padding: 0.45rem 0.8rem; color: var(--text); outline: none; font-size: 0.85rem;
+}
+.lq-warn { color: var(--warn); font-size: 0.72rem; font-weight: 600; }
+.lq-file { display: flex; align-items: center; gap: 0.5rem; padding-left: 1.25rem; font-size: 0.85rem; flex-wrap: wrap; }
 .divider { border: none; border-top: 1px solid var(--border); margin: 1.25rem 0; }
 .hint { font-size: 0.78rem; color: var(--text-sec); }
 
@@ -295,6 +307,7 @@
             <div class="stat-box"><div class="v" id="sc-dup">0</div><div class="l">Skipped (dup)</div></div>
             <div class="stat-box"><div class="v" id="sc-meta">0</div><div class="l">Skipped (meta)</div></div>
             <div class="stat-box"><div class="v" id="sc-nonvid">0</div><div class="l">Non-video</div></div>
+            <div class="stat-box"><div class="v" id="sc-lowq">0</div><div class="l">Low quality</div></div>
             <div class="stat-box"><div class="v" style="color:var(--info)" id="sc-sub-added">0</div><div class="l">Subtitles added</div></div>
             <div class="stat-box"><div class="v" id="sc-sub-skipped">0</div><div class="l">Subtitles skipped</div></div>
             <div class="stat-box"><div class="v" style="color:var(--danger)" id="sc-errors">0</div><div class="l">Errors</div></div>
@@ -511,6 +524,69 @@
         <p class="hint mb-3">Pick copies to delete, or "Delete all" to keep only the newest of each group.</p>
         <div class="dead-list" id="dup-list">
             <div class="hint">No duplicates to show yet. Run a scan above.</div>
+        </div>
+    </div>
+
+    <div class="tool-card">
+        <div class="flex items-center justify-between flex-wrap gap-2">
+            <h2 style="margin-bottom:0"><i class="fa-solid fa-video-slash"></i> Low-Quality Cleanup</h2>
+            <span id="lq-status-pill" class="status-pill status-idle">Idle</span>
+        </div>
+
+        <p class="hint mt-3 mb-4">
+            Find CAM, TS (Telesync), TC (Telecine) and SCR (Screener) files in the database by their stored file name, then delete the ones you don't want.
+        </p>
+
+        <div class="stat-grid mb-4">
+            <div class="stat-box"><div class="v" id="lq-scanned">0</div><div class="l">Titles scanned</div></div>
+            <div class="stat-box"><div class="v" style="color:var(--warn)" id="lq-count">0</div><div class="l">Low-quality files</div></div>
+            <div class="stat-box"><div class="v" id="lq-purged">0</div><div class="l">Removed</div></div>
+        </div>
+
+        <div class="flex items-center gap-2 flex-wrap mb-2">
+            <button class="btn btn-primary" id="lq-start-btn" onclick="startLowQualityCheck()">
+                <i class="fa-solid fa-magnifying-glass"></i> Scan for low-quality files
+            </button>
+            <button class="btn btn-danger" id="lq-cancel-btn" onclick="cancelLowQualityCheck()" disabled>
+                <i class="fa-solid fa-stop"></i> Stop
+            </button>
+        </div>
+        <div id="lq-current" class="text-sm mb-2" style="color:var(--text-sec)">No scan running</div>
+
+        <div id="lq-purge-progress" class="hidden mb-2">
+            <div class="flex items-center justify-between mb-1 text-sm flex-wrap gap-2">
+                <span class="font-semibold" id="lq-purge-label"><i class="fa-solid fa-broom"></i> Removing low-quality files…</span>
+                <span style="color:var(--text-sec)"><span id="lq-purge-done">0</span>/<span id="lq-purge-total">0</span></span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="lq-purge-bar"></div></div>
+        </div>
+
+        <hr class="divider">
+
+        <div class="flex items-center gap-2 flex-wrap mb-3">
+            <select class="lq-input" id="lq-filter" style="max-width:9rem" onchange="renderLowQualityList()">
+                <option value="">All</option>
+                <option value="CAM">CAM</option>
+                <option value="TS">TS</option>
+                <option value="TC">TC</option>
+                <option value="SCR">SCR</option>
+            </select>
+            <input class="lq-input" id="lq-search" type="text" placeholder="Search title…" style="max-width:16rem" oninput="renderLowQualityList()">
+            <label class="flex items-center gap-2 text-sm">
+                <input type="checkbox" id="lq-select-all" onchange="toggleLowQualityAll(this.checked)"> Select all
+            </label>
+        </div>
+        <div class="dead-list" id="lq-list" style="max-height:420px">
+            <div class="hint">No low-quality files to show yet. Run a scan above.</div>
+        </div>
+
+        <div class="flex items-center justify-between mt-3 flex-wrap gap-2">
+            <label class="flex items-center gap-2 text-sm">
+                <input type="checkbox" id="lq-delete-file"> Also delete from Telegram channel
+            </label>
+            <button class="btn btn-danger" type="button" id="lq-delete-btn" onclick="purgeLowQuality()" disabled>
+                <i class="fa-solid fa-trash"></i> Delete selected (<span id="lq-selected-count">0</span>)
+            </button>
         </div>
     </div>
 
@@ -819,6 +895,7 @@ function renderScan(s) {
     setText('sc-dup', c.skipped_dup || 0);
     setText('sc-meta', c.skipped_meta || 0);
     setText('sc-nonvid', c.skipped_nonvid || 0);
+    setText('sc-lowq', c.skipped_low_quality || 0);
     setText('sc-sub-added', c.subtitles_added || 0);
     setText('sc-sub-skipped', c.subtitles_skipped || 0);
     setText('sc-errors', c.errors || 0);
@@ -1212,6 +1289,232 @@ function startDupPurgePolling() {
     dupPurgeTimer = setInterval(pollDup, 700);
 }
 
+/* ─────────────── Low-quality cleanup ─────────────── */
+let lqTimer = null;
+let lqPurgeActive = false;
+let lqEntries = [];
+const lqSelected = new Set();
+
+async function startLowQualityCheck() {
+    try {
+        const res = await fetch('/api/admin/tools/low-quality/start', { method: 'POST' });
+        const data = await res.json();
+        if (res.ok) {
+            lqSelected.clear();
+            showToast('Low-quality scan started.', 'success', 'Low quality');
+            startLowQualityPolling(1500);
+        } else {
+            showToast(data.detail || 'Could not start.', 'error', 'Error');
+        }
+    } catch (e) { showToast('Network error.', 'error', 'Error'); }
+}
+
+async function cancelLowQualityCheck() {
+    try {
+        const res = await fetch('/api/admin/tools/low-quality/cancel', { method: 'POST' });
+        const data = await res.json();
+        showToast(data.message || 'Stop requested.', data.ok ? 'info' : 'error', 'Low quality');
+    } catch (e) { showToast('Network error.', 'error', 'Error'); }
+}
+
+function startLowQualityPolling(interval) {
+    if (lqTimer) clearInterval(lqTimer);
+    pollLowQuality();
+    lqTimer = setInterval(pollLowQuality, interval);
+}
+
+async function pollLowQuality() {
+    try {
+        const res = await fetch('/api/admin/tools/low-quality/status');
+        const data = await res.json();
+        renderLowQuality(data.data || {});
+    } catch (e) { /* ignore */ }
+}
+
+function renderLowQuality(s) {
+    const pill = document.getElementById('lq-status-pill');
+    const status = s.status || 'idle';
+    pill.className = 'status-pill status-' + status;
+    pill.textContent = status.charAt(0).toUpperCase() + status.slice(1);
+
+    setText('lq-scanned', s.scanned || 0);
+    setText('lq-count', s.count || 0);
+    setText('lq-purged', s.purged || 0);
+
+    const startBtn = document.getElementById('lq-start-btn');
+    const cancelBtn = document.getElementById('lq-cancel-btn');
+    const pStatus = s.purge_status || 'idle';
+    if (s.is_running) {
+        startBtn.disabled = true; cancelBtn.disabled = false;
+        document.getElementById('lq-current').textContent = `Scanning… ${s.scanned || 0} titles checked`;
+    } else {
+        startBtn.disabled = pStatus === 'running'; cancelBtn.disabled = true;
+        document.getElementById('lq-current').textContent =
+            status === 'completed' ? `Done — ${s.count || 0} low-quality file(s) found.` :
+            status === 'cancelled' ? 'Stopped.' :
+            status === 'error' ? 'Scan failed.' : 'No scan running';
+        if (lqTimer && pStatus !== 'running') { clearInterval(lqTimer); lqTimer = null; }
+    }
+
+    renderLowQualityPurge(s);
+    lqEntries = s.entries || [];
+    const ids = new Set(lqEntries.map(e => e.id));
+    for (const id of Array.from(lqSelected)) if (!ids.has(id)) lqSelected.delete(id);
+    renderLowQualityList();
+}
+
+function renderLowQualityPurge(s) {
+    const box = document.getElementById('lq-purge-progress');
+    const pStatus = s.purge_status || 'idle';
+    if (pStatus === 'running') {
+        lqPurgeActive = true;
+        box.classList.remove('hidden');
+        setText('lq-purge-done', s.purge_done || 0);
+        setText('lq-purge-total', s.purge_total || 0);
+        document.getElementById('lq-purge-bar').style.width = (s.purge_progress || 0) + '%';
+        if (!lqTimer) startLowQualityPolling(700);
+        return;
+    }
+    if (lqPurgeActive && (pStatus === 'completed' || pStatus === 'error')) {
+        lqPurgeActive = false;
+        setText('lq-purge-done', s.purge_done || 0);
+        document.getElementById('lq-purge-bar').style.width = '100%';
+        document.getElementById('lq-purge-label').innerHTML = pStatus === 'completed'
+            ? '<i class="fa-solid fa-check"></i> Cleanup complete'
+            : '<i class="fa-solid fa-triangle-exclamation"></i> Cleanup failed';
+        showToast(
+            pStatus === 'completed' ? `Removed ${s.purge_total || 0} low-quality file(s).` : (s.error || 'Cleanup failed.'),
+            pStatus === 'completed' ? 'success' : 'error', 'Low quality'
+        );
+        setTimeout(() => document.getElementById('lq-purge-progress').classList.add('hidden'), 2500);
+    }
+}
+
+function lqVisibleEntries() {
+    const label = document.getElementById('lq-filter').value;
+    const q = document.getElementById('lq-search').value.trim().toLowerCase();
+    return lqEntries.filter(e =>
+        (!label || e.label === label) && (!q || String(e.title || '').toLowerCase().includes(q)));
+}
+
+function lqEpisodeTag(e) {
+    if (e.media_type !== 'tv') return '';
+    const pad = n => String(n ?? 0).padStart(2, '0');
+    return `S${pad(e.season)}E${pad(e.episode)} · `;
+}
+
+function renderLowQualityList() {
+    const list = document.getElementById('lq-list');
+    const visible = lqVisibleEntries();
+    const groups = new Map();
+    for (const e of visible) {
+        const key = `${e.media_type}|${e.db_index}|${e.tmdb_id}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(e);
+    }
+
+    if (!visible.length) {
+        list.innerHTML = `<div class="hint">${lqEntries.length ? 'No files match the filter.' : 'No low-quality files to show.'}</div>`;
+    } else {
+        list.innerHTML = Array.from(groups.values()).map(items => {
+            const first = items[0];
+            const year = first.year ? ` (${first.year})` : '';
+            return `
+            <div class="dead-row" style="flex-direction:column;align-items:stretch;gap:0.4rem">
+                <div class="min-w-0 truncate font-semibold">
+                    <i class="fa-solid ${first.media_type === 'tv' ? 'fa-tv' : 'fa-film'}" style="color:var(--warn)"></i>
+                    ${escapeHtml(first.title || 'Unknown')}${escapeHtml(year)}
+                    <span class="c-id">· ${first.media_type === 'tv' ? 'TV' : 'Movie'} · ${items.length} file(s)</span>
+                </div>
+                ${items.map(e => `
+                    <div class="lq-file">
+                        <input type="checkbox" class="lq-cb" data-id="${escapeHtmlAttr(e.id)}"
+                            ${lqSelected.has(e.id) ? 'checked' : ''} onchange="toggleLowQualityEntry(this)">
+                        <span class="lq-badge">${escapeHtml(e.label)}</span>
+                        <span class="min-w-0 truncate" style="flex:1">${escapeHtml(lqEpisodeTag(e))}${escapeHtml(e.name || 'file')}
+                            <span class="c-id">· ${escapeHtml(e.size || '')}</span></span>
+                        ${e.only_file ? `<span class="lq-warn"><i class="fa-solid fa-triangle-exclamation"></i> Only file — deleting removes this ${e.media_type === 'tv' ? 'episode' : 'title'}</span>` : ''}
+                        ${e.link ? `<a class="c-id" href="${escapeHtmlAttr(e.link)}" target="_blank" rel="noopener noreferrer"><i class="fa-brands fa-telegram"></i> Open in Telegram</a>` : ''}
+                    </div>
+                `).join('')}
+            </div>`;
+        }).join('');
+    }
+
+    const allBox = document.getElementById('lq-select-all');
+    allBox.checked = visible.length > 0 && visible.every(e => lqSelected.has(e.id));
+    setText('lq-selected-count', lqSelected.size);
+    document.getElementById('lq-delete-btn').disabled = lqPurgeActive || !lqSelected.size;
+}
+
+function toggleLowQualityEntry(cb) {
+    if (cb.checked) lqSelected.add(cb.dataset.id); else lqSelected.delete(cb.dataset.id);
+    renderLowQualityList();
+}
+
+function toggleLowQualityAll(checked) {
+    for (const e of lqVisibleEntries()) {
+        if (checked) lqSelected.add(e.id); else lqSelected.delete(e.id);
+    }
+    renderLowQualityList();
+}
+
+async function purgeLowQuality() {
+    const ids = Array.from(lqSelected);
+    if (!ids.length) { showToast('Select at least one file to delete.', 'error', 'Low quality'); return; }
+    const deleteFile = document.getElementById('lq-delete-file').checked;
+
+    //----- Count movies / episodes that lose their last copy with this selection
+    const picked = new Map();
+    for (const e of lqEntries) {
+        if (!lqSelected.has(e.id)) continue;
+        const slot = `${e.media_type}|${e.db_index}|${e.tmdb_id}|${e.season}|${e.episode}`;
+        const cur = picked.get(slot) || { n: 0, total: e.siblings || 1 };
+        cur.n += 1;
+        picked.set(slot, cur);
+    }
+    const emptied = Array.from(picked.values()).filter(v => v.n >= v.total).length;
+    let msg = `Delete ${ids.length} selected file(s) from the database?`;
+    if (emptied) msg += `\n\n${emptied} movie(s)/episode(s) have no other copy and will be removed completely.`;
+    msg += deleteFile
+        ? '\n\nThe messages will also be deleted from the Telegram channel.'
+        : '\n\nThe Telegram messages will be kept.';
+    if (!confirm(msg)) return;
+
+    document.getElementById('lq-delete-btn').disabled = true;
+    document.getElementById('lq-start-btn').disabled = true;
+    const box = document.getElementById('lq-purge-progress');
+    box.classList.remove('hidden');
+    document.getElementById('lq-purge-label').innerHTML = '<i class="fa-solid fa-broom"></i> Removing low-quality files…';
+    document.getElementById('lq-purge-bar').style.width = '0%';
+    setText('lq-purge-done', 0);
+
+    try {
+        const res = await fetch('/api/admin/tools/low-quality/purge', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ stream_ids: ids, delete_file: deleteFile })
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+            setText('lq-purge-total', data.total || 0);
+            showToast(data.message || 'Cleanup started.', 'info', 'Low quality');
+            lqPurgeActive = true;
+            startLowQualityPolling(700);
+        } else {
+            box.classList.add('hidden');
+            showToast(data.message || data.detail || 'Nothing removed.', 'error', 'Low quality');
+            document.getElementById('lq-start-btn').disabled = false;
+            renderLowQualityList();
+        }
+    } catch (e) {
+        box.classList.add('hidden');
+        showToast('Network error.', 'error', 'Error');
+        document.getElementById('lq-start-btn').disabled = false;
+        renderLowQualityList();
+    }
+}
+
 let baData = null;
 let baApplyTimer = null;
 
@@ -1454,6 +1757,10 @@ pollDbc().then(() => {
 pollDup().then(() => {
     const pill = document.getElementById('dup-status-pill');
     if (pill.classList.contains('status-running')) startDupPolling();
+});
+pollLowQuality().then(() => {
+    const pill = document.getElementById('lq-status-pill');
+    if (pill.classList.contains('status-running')) startLowQualityPolling(1500);
 });
 </script>
 

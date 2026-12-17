@@ -1,0 +1,348 @@
+{% extends "base.html" %}
+{% block title %}Skipped Files - Telegram Stremio{% endblock %}
+
+{% block content %}
+<style>
+  .sk-chips { display: flex; gap: .4rem; flex-wrap: wrap; }
+  .sk-chip { padding: .35rem .85rem; border-radius: 9999px; border: 1px solid var(--border); cursor: pointer; font-size: .82rem; color: var(--text-sec); background: transparent; transition: all .15s var(--ease); }
+  .sk-chip span { margin-left: .3rem; font-size: .75rem; opacity: .75; }
+  .sk-chip:hover { color: var(--text); }
+  .sk-chip.active { background: color-mix(in srgb, var(--primary) 12%, transparent); color: var(--primary); border-color: color-mix(in srgb, var(--primary) 50%, var(--border)); }
+  .sk-tools { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; margin: 1rem 0; }
+  .sk-tools .field { flex: 1 1 240px; min-width: 0; }
+  .sk-list { display: flex; flex-direction: column; gap: .6rem; }
+  .sk-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .75rem; align-items: start; padding: .85rem 1rem; border: 1px solid var(--border); border-radius: 14px; background: var(--card); }
+  .sk-row input[type=checkbox] { margin-top: .3rem; }
+  .sk-name { font-weight: 500; font-size: .92rem; word-break: break-word; }
+  .sk-caption { font-size: .8rem; color: var(--text-sec); word-break: break-word; }
+  .sk-meta { display: flex; flex-wrap: wrap; gap: .35rem .9rem; font-size: .78rem; color: var(--text-sec); margin-top: .35rem; }
+  .sk-meta a { color: var(--primary); }
+  .sk-reason { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-top: .35rem; font-size: .82rem; }
+  .sk-badge { padding: 1px 8px; border-radius: 9999px; font-size: .72rem; line-height: 1.5; background: color-mix(in srgb, var(--warn) 22%, transparent); color: var(--text); border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--border)); white-space: nowrap; }
+  .sk-badge.r-low_quality { background: color-mix(in srgb, var(--danger) 18%, transparent); border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); }
+  .sk-badge.r-insert_failed, .sk-badge.r-lookup_error { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+  .sk-detail { color: var(--text-sec); word-break: break-word; }
+  .sk-actions { display: flex; flex-direction: column; gap: .35rem; }
+  .sk-btn { border: 1px solid var(--border); border-radius: 9999px; padding: .35rem .8rem; font-size: .78rem; cursor: pointer; background: transparent; color: var(--text); display: flex; align-items: center; justify-content: center; gap: .35rem; white-space: nowrap; }
+  .sk-btn:hover { background: var(--card-high); }
+  .sk-btn:disabled { opacity: .5; cursor: wait; }
+  .sk-btn.retry i { color: var(--ok); }
+  .sk-btn.fix i { color: var(--primary); }
+  .sk-btn.dismiss i { color: var(--text-sec); }
+  .sk-empty { text-align: center; padding: 3.5rem 1rem; color: var(--text-sec); }
+  .sk-note { font-size: .82rem; color: var(--text-sec); border: 1px dashed var(--border); border-radius: 12px; padding: .6rem .9rem; margin-bottom: 1rem; }
+  .sk-pager { display: flex; align-items: center; justify-content: center; gap: .75rem; margin-top: 1.5rem; }
+  .sk-pager button { min-width: 2.4rem; height: 2.4rem; padding: 0 .9rem; border: 1px solid var(--border); background: transparent; color: var(--text); border-radius: 9999px; cursor: pointer; }
+  .sk-pager button:disabled { opacity: .35; cursor: not-allowed; }
+  .sk-pager .pageinfo { color: var(--text-sec); font-size: .85rem; }
+  #sk-fix { border: 1px solid var(--border); border-radius: 16px; background: var(--card); color: var(--text); padding: 1.25rem; width: min(440px, 92vw); }
+  #sk-fix::backdrop { background: rgba(0,0,0,.55); }
+  #sk-fix label { display: block; font-size: .8rem; color: var(--text-sec); margin: .7rem 0 .25rem; }
+  #sk-fix .field { width: 100%; }
+  @media (max-width: 640px) {
+    .sk-row { grid-template-columns: auto minmax(0, 1fr); }
+    .sk-actions { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; }
+  }
+</style>
+
+<div class="sk-shell">
+  <header class="page-head">
+    <div>
+      <h1 class="page-title">Skipped Files</h1>
+      <p class="page-sub">Files that were not added to the library (kept for 30 days)</p>
+    </div>
+    <div class="page-actions">
+      <label class="text-sm muted flex items-center gap-2"><input type="checkbox" id="sk-auto" checked> Auto-refresh</label>
+      <button id="sk-refresh" class="btn-ghost px-4 py-2 text-sm"><i class="fa-solid fa-rotate"></i> Refresh</button>
+      <button id="sk-clear" class="btn-danger px-4 py-2 text-sm"><i class="fa-solid fa-trash"></i> Clear all</button>
+    </div>
+  </header>
+
+  {% if not skip_channel_set %}
+  <div class="sk-note"><i class="fa-solid fa-circle-info"></i> No skip channel is set, so skipped files are only listed here. Set one in Settings to also get a copy of each file with the reason.</div>
+  {% endif %}
+
+  <div id="sk-chips" class="sk-chips"></div>
+
+  <div class="sk-tools">
+    <input id="sk-search" type="search" class="field px-3 py-2 text-sm" placeholder="Search file name, reason or channel" autocomplete="off" maxlength="200">
+    <label class="text-sm muted flex items-center gap-2"><input type="checkbox" id="sk-all"> Select page</label>
+    <button id="sk-bulk" class="btn-ghost px-4 py-2 text-sm" disabled><i class="fa-solid fa-xmark"></i> Dismiss selected (<span id="sk-selcount">0</span>)</button>
+  </div>
+
+  <div id="sk-list" class="sk-list"></div>
+  <div id="sk-pager" class="sk-pager"></div>
+</div>
+
+<dialog id="sk-fix" aria-label="Fix with ID">
+  <form id="sk-fix-form" method="dialog">
+    <h2 class="font-medium">Fix with ID</h2>
+    <p id="sk-fix-name" class="sk-caption mt-1"></p>
+    <label for="sk-fix-id">IMDb or TMDB id (or link)</label>
+    <input id="sk-fix-id" class="field px-3 py-2 text-sm" placeholder="tt1234567 or 12345" autocomplete="off" maxlength="200" required>
+    <label class="flex items-center gap-2" style="color:var(--text)"><input type="checkbox" id="sk-fix-series"> This is a series episode</label>
+    <div id="sk-fix-ep" class="grid grid-cols-2 gap-3" hidden>
+      <div><label for="sk-fix-season">Season</label><input id="sk-fix-season" type="number" min="0" class="field px-3 py-2 text-sm"></div>
+      <div><label for="sk-fix-episode">Episode</label><input id="sk-fix-episode" type="number" min="1" class="field px-3 py-2 text-sm"></div>
+    </div>
+    <div class="flex justify-end gap-2 mt-5">
+      <button type="button" id="sk-fix-cancel" class="btn-ghost px-4 py-2 text-sm">Cancel</button>
+      <button type="submit" id="sk-fix-save" class="btn-primary px-4 py-2 text-sm"><i class="fa-solid fa-check"></i> Add</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+(() => {
+  const PER_PAGE = 50;
+  const REFRESH_MS = 15000;
+  const state = { page: 1, reason: '', q: '', items: [], total: 0, selected: new Set(), fixId: null, busy: false };
+  const $ = id => document.getElementById(id);
+
+  //----- Only Telegram links become hrefs
+  const safeLink = url => /^https:\/\/t\.me\/[A-Za-z0-9_/]+$/.test(String(url || '')) ? String(url) : '';
+
+  function relTime(iso) {
+    const t = Date.parse(iso || '');
+    if (!t) return '';
+    const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 60) return 'just now';
+    const m = Math.round(s / 60); if (m < 60) return `${m} min ago`;
+    const h = Math.round(m / 60); if (h < 24) return `${h} h ago`;
+    const d = Math.round(h / 24); return `${d} day${d === 1 ? '' : 's'} ago`;
+  }
+
+  function fmtSize(n) {
+    n = Number(n) || 0;
+    if (!n) return '';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+  }
+
+  function looksLikeSeries(it) {
+    return /\bS\d{1,2}\s*[._ -]?E\d{1,4}\b|\bseason\b|\bepisode\b/i.test(`${it.name || ''} ${it.caption || ''}`) || it.reason_code === 'bad_episode';
+  }
+
+  function chipsHtml(data) {
+    const counts = data.counts || {};
+    const reasons = data.reasons || {};
+    let html = `<button class="sk-chip${state.reason ? '' : ' active'}" data-reason="">All<span>${escapeHtml(data.all || 0)}</span></button>`;
+    for (const code of Object.keys(reasons)) {
+      if (!counts[code] && state.reason !== code) continue;
+      html += `<button class="sk-chip${state.reason === code ? ' active' : ''}" data-reason="${escapeHtml(code)}">${escapeHtml(reasons[code])}<span>${escapeHtml(counts[code] || 0)}</span></button>`;
+    }
+    return html;
+  }
+
+  function rowHtml(it) {
+    const link = safeLink(it.link), copy = safeLink(it.copy_link);
+    const meta = [
+      `<span title="${escapeHtml(it.created_at || '')}"><i class="fa-regular fa-clock"></i> ${escapeHtml(relTime(it.created_at))}</span>`,
+      `<span><i class="fa-solid fa-tower-broadcast"></i> ${escapeHtml(it.chat_title || it.chat_id)} · #${escapeHtml(it.msg_id)}</span>`,
+    ];
+    if (it.size) meta.push(`<span>${escapeHtml(fmtSize(it.size))}</span>`);
+    if (it.attempts > 1) meta.push(`<span>${escapeHtml(it.attempts)} attempts</span>`);
+    if (it.source) meta.push(`<span>${escapeHtml(it.source)}</span>`);
+    if (link) meta.push(`<a href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer"><i class="fa-brands fa-telegram"></i> Open in Telegram</a>`);
+    if (copy) meta.push(`<a href="${escapeHtml(copy)}" target="_blank" rel="noopener noreferrer"><i class="fa-regular fa-copy"></i> Open copy</a>`);
+    return `<div class="sk-row" data-id="${escapeHtml(it.id)}">
+      <input type="checkbox" class="sk-sel" data-id="${escapeHtml(it.id)}" ${state.selected.has(it.id) ? 'checked' : ''} aria-label="Select">
+      <div class="min-w-0">
+        <div class="sk-name">${escapeHtml(it.name)}</div>
+        ${it.caption ? `<div class="sk-caption">${escapeHtml(it.caption)}</div>` : ''}
+        <div class="sk-reason"><span class="sk-badge r-${escapeHtml(it.reason_code)}">${escapeHtml(it.reason_label)}</span>${it.detail ? `<span class="sk-detail">${escapeHtml(it.detail)}</span>` : ''}</div>
+        <div class="sk-meta">${meta.join('')}</div>
+      </div>
+      <div class="sk-actions">
+        <button class="sk-btn retry" data-act="retry" data-id="${escapeHtml(it.id)}"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+        <button class="sk-btn fix" data-act="fix" data-id="${escapeHtml(it.id)}"><i class="fa-solid fa-wand-magic-sparkles"></i> Fix with ID</button>
+        <button class="sk-btn dismiss" data-act="dismiss" data-id="${escapeHtml(it.id)}"><i class="fa-solid fa-xmark"></i> Dismiss</button>
+      </div>
+    </div>`;
+  }
+
+  function renderSelection() {
+    const visible = state.items.map(i => i.id);
+    $('sk-selcount').textContent = state.selected.size;
+    $('sk-bulk').disabled = state.selected.size === 0;
+    $('sk-all').checked = visible.length > 0 && visible.every(id => state.selected.has(id));
+  }
+
+  function render(data) {
+    $('sk-chips').innerHTML = chipsHtml(data);
+    $('sk-list').innerHTML = state.items.length
+      ? state.items.map(rowHtml).join('')
+      : `<div class="sk-empty"><span class="mx-auto mb-3 grid place-items-center w-12 h-12 rounded-full bg-card-high"><i class="fa-solid fa-circle-check"></i></span><p>${state.q || state.reason ? 'Nothing matches this filter.' : 'No skipped files.'}</p></div>`;
+    const pages = Math.max(1, Math.ceil(state.total / PER_PAGE));
+    $('sk-pager').innerHTML = pages > 1
+      ? `<button data-page="${state.page - 1}" ${state.page <= 1 ? 'disabled' : ''}><i class="fa-solid fa-chevron-left"></i> Prev</button>
+         <span class="pageinfo">Page ${state.page} of ${pages} · ${state.total} total</span>
+         <button data-page="${state.page + 1}" ${state.page >= pages ? 'disabled' : ''}>Next <i class="fa-solid fa-chevron-right"></i></button>`
+      : '';
+    renderSelection();
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || data.message || 'Request failed');
+    return data;
+  }
+
+  async function load(quiet = false) {
+    if (state.busy && quiet) return;
+    if (!quiet && !state.items.length) $('sk-list').innerHTML = '<p class="muted text-sm">Loading…</p>';
+    try {
+      const params = new URLSearchParams({ page: state.page, per_page: PER_PAGE, reason: state.reason, q: state.q });
+      const data = await api('/api/admin/skipped?' + params);
+      state.items = data.items || [];
+      state.total = data.total || 0;
+      const pages = Math.max(1, Math.ceil(state.total / PER_PAGE));
+      if (state.page > pages) { state.page = pages; return load(quiet); }
+      const ids = new Set(state.items.map(i => i.id));
+      state.selected.forEach(id => { if (!ids.has(id)) state.selected.delete(id); });
+      render(data);
+    } catch (e) {
+      if (!quiet) $('sk-list').innerHTML = '<p style="color:var(--danger)">Failed to load skipped files.</p>';
+    }
+  }
+
+  async function dismiss(ids) {
+    if (!ids.length) return;
+    try {
+      if (ids.length === 1) await api('/api/admin/skipped/' + encodeURIComponent(ids[0]), { method: 'DELETE' });
+      else await api('/api/admin/skipped/bulk-delete', { method: 'POST', body: JSON.stringify({ ids }) });
+      ids.forEach(id => state.selected.delete(id));
+      showToast(ids.length === 1 ? 'Removed from the list.' : `${ids.length} files removed from the list.`, 'success', 'Dismissed');
+      load();
+    } catch (e) {
+      showToast(e.message, 'error', 'Error');
+    }
+  }
+
+  function showOutcome(data, what) {
+    if (data.status === 'success') {
+      showToast(`Added "${data.title || 'title'}".`, 'success', what);
+    } else {
+      const r = data.reason || {};
+      showToast(`${r.label || 'Still not matched'}${r.detail ? ' — ' + r.detail : ''}`, 'error', `${what} failed`, 5000);
+    }
+    load();
+  }
+
+  async function retry(id, btn) {
+    btn.disabled = true; state.busy = true;
+    try {
+      showOutcome(await api(`/api/admin/skipped/${encodeURIComponent(id)}/retry`, { method: 'POST' }), 'Retry');
+    } catch (e) {
+      showToast(e.message, 'error', 'Retry failed', 5000);
+    } finally {
+      btn.disabled = false; state.busy = false;
+    }
+  }
+
+  function openFix(id) {
+    const it = state.items.find(i => i.id === id);
+    if (!it) return;
+    state.fixId = id;
+    $('sk-fix-name').textContent = it.name || '';
+    $('sk-fix-id').value = '';
+    const series = looksLikeSeries(it);
+    $('sk-fix-series').checked = series;
+    $('sk-fix-ep').hidden = !series;
+    const m = /S(\d{1,2})\s*[._ -]?E(\d{1,4})/i.exec(`${it.name || ''} ${it.caption || ''}`);
+    $('sk-fix-season').value = m ? Number(m[1]) : '';
+    $('sk-fix-episode').value = m ? Number(m[2]) : '';
+    $('sk-fix').showModal();
+    $('sk-fix-id').focus();
+  }
+
+  async function submitFix(ev) {
+    ev.preventDefault();
+    const body = { id: $('sk-fix-id').value.trim() };
+    if ($('sk-fix-series').checked) {
+      body.season = $('sk-fix-season').value;
+      body.episode = $('sk-fix-episode').value;
+      if (body.season === '' || body.episode === '') { showToast('Enter the season and episode.', 'error', 'Fix with ID'); return; }
+    }
+    const btn = $('sk-fix-save');
+    btn.disabled = true; state.busy = true;
+    try {
+      const data = await api(`/api/admin/skipped/${encodeURIComponent(state.fixId)}/fix`, { method: 'POST', body: JSON.stringify(body) });
+      if (data.status === 'success') $('sk-fix').close();
+      showOutcome(data, 'Fix with ID');
+    } catch (e) {
+      showToast(e.message, 'error', 'Fix with ID failed', 5000);
+    } finally {
+      btn.disabled = false; state.busy = false;
+    }
+  }
+
+  //----- Events (delegated; no inline handlers)
+  $('sk-chips').addEventListener('click', e => {
+    const chip = e.target.closest('.sk-chip');
+    if (!chip) return;
+    state.reason = chip.dataset.reason || '';
+    state.page = 1;
+    load();
+  });
+  $('sk-list').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const id = btn.dataset.id;
+    if (btn.dataset.act === 'retry') retry(id, btn);
+    else if (btn.dataset.act === 'fix') openFix(id);
+    else if (btn.dataset.act === 'dismiss') dismiss([id]);
+  });
+  $('sk-list').addEventListener('change', e => {
+    if (!e.target.classList.contains('sk-sel')) return;
+    if (e.target.checked) state.selected.add(e.target.dataset.id); else state.selected.delete(e.target.dataset.id);
+    renderSelection();
+  });
+  $('sk-all').addEventListener('change', e => {
+    state.items.forEach(i => e.target.checked ? state.selected.add(i.id) : state.selected.delete(i.id));
+    document.querySelectorAll('.sk-sel').forEach(cb => { cb.checked = e.target.checked; });
+    renderSelection();
+  });
+  $('sk-pager').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-page]');
+    if (!btn || btn.disabled) return;
+    state.page = Number(btn.dataset.page) || 1;
+    load();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  let searchTimer = null;
+  $('sk-search').addEventListener('input', e => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { state.q = e.target.value.trim(); state.page = 1; load(); }, 300);
+  });
+  $('sk-bulk').addEventListener('click', () => {
+    const ids = [...state.selected];
+    if (ids.length && confirm(`Dismiss ${ids.length} selected file${ids.length === 1 ? '' : 's'}? They stay in Telegram; only the list entries are removed.`)) dismiss(ids);
+  });
+  $('sk-clear').addEventListener('click', async () => {
+    if (!confirm('Clear the whole skipped files list? Files in Telegram are not touched.')) return;
+    try {
+      const data = await api('/api/admin/skipped', { method: 'DELETE' });
+      state.selected.clear();
+      showToast(`${data.deleted || 0} entries cleared.`, 'success', 'Cleared');
+      load();
+    } catch (e) {
+      showToast(e.message, 'error', 'Error');
+    }
+  });
+  $('sk-refresh').addEventListener('click', () => load());
+  $('sk-fix-series').addEventListener('change', e => { $('sk-fix-ep').hidden = !e.target.checked; });
+  $('sk-fix-cancel').addEventListener('click', () => $('sk-fix').close());
+  $('sk-fix-form').addEventListener('submit', submitFix);
+
+  //----- Light polling while the tab is visible (bulk uploads keep adding entries)
+  setInterval(() => {
+    if ($('sk-auto').checked && document.visibilityState === 'visible' && !$('sk-fix').open) load(true);
+  }, REFRESH_MS);
+
+  load();
+})();
+</script>
+{% endblock %}

@@ -16,6 +16,7 @@ from pymongo import ASCENDING, DESCENDING
 from Backend.config import Telegram
 from Backend.helper.bounded import BoundedDict
 from Backend.helper.encrypt import decode_string, encode_string
+from Backend.helper.low_quality import detect_low_quality
 from Backend.helper.modal import Episode, MovieSchema, QualityDetail, QualityPart, Season, TVShowSchema
 from Backend.helper.settings_manager import SettingsManager
 from Backend.helper.task_manager import delete_message
@@ -152,6 +153,11 @@ class Database:
                 await tracking["stream_analytics"].create_index([("logged_at", ASCENDING)], expireAfterSeconds=30 * 86400)
             except Exception as e:
                 LOGGER.error(f"Failed creating stream_analytics TTL index: {e}")
+            try:
+                from Backend.helper.skipped_files import ensure_skipped_indexes
+                await ensure_skipped_indexes(tracking)
+            except Exception as e:
+                LOGGER.error(f"Failed creating skipped_files indexes: {e}")
 
         for db_key in list(self.dbs.keys()):
             if db_key.startswith("storage_"):
@@ -1595,10 +1601,35 @@ class Database:
         except (TypeError, ValueError):
             return False
 
+    #----- Auto-replace: a better (non CAM/TS) copy arriving drops the CAM/TS copies of the same movie/episode
+    async def _drop_low_quality(self, existing_qualities: List[dict], quality_to_update: dict) -> List[dict]:
+        settings = SettingsManager.current()
+        if not settings.low_quality_auto_replace or detect_low_quality(quality_to_update.get("name") or ""):
+            return existing_qualities
+        try:
+            new_id = quality_to_update.get("id")
+            new_group = quality_to_update.get("group_key")
+            kept, dropped = [], []
+            for q in existing_qualities:
+                is_new = (new_id and q.get("id") == new_id) or (new_group and q.get("group_key") == new_group)
+                if not is_new and detect_low_quality(q.get("name") or ""):
+                    dropped.append(q)
+                else:
+                    kept.append(q)
+            for q in dropped:
+                LOGGER.info(f"Auto-replace: removed low-quality copy '{q.get('name')}' (better copy '{quality_to_update.get('name')}' arrived).")
+                if settings.low_quality_auto_replace_delete_file:
+                    await self._queue_quality_deletion(q)
+            return kept
+        except Exception as e:
+            LOGGER.warning(f"Auto-replace of low-quality copies failed: {e}")
+            return existing_qualities
+
     async def _apply_quality_update(
         self, existing_qualities: List[dict], quality_to_update: dict,
         is_personal: bool = False, status: Optional[dict] = None
     ) -> List[dict]:
+        existing_qualities = await self._drop_low_quality(existing_qualities, quality_to_update)
         target_quality = quality_to_update.get("quality")
         incoming_group_key = quality_to_update.get("group_key")
         replace_mode = SettingsManager.current().replace_mode

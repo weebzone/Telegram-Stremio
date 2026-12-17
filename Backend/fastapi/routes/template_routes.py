@@ -13,6 +13,7 @@ from Backend.fastapi.security.credentials import (
 from Backend.fastapi.themes import get_all_themes, get_theme, theme_key
 from Backend.helper.analytics import client_ip_from, get_activity_overview
 from Backend.helper.bounded import BoundedDict
+from Backend.helper.low_quality import detect_low_quality
 from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS
 from Backend.helper.metadata import resolve_cover_url
 from Backend.helper.pyro import get_readable_time
@@ -23,6 +24,7 @@ from Backend.pyrofork.bot import StreamBot, multi_clients, work_loads_summary
 
 templates = Jinja2Templates(directory="Backend/fastapi/templates")
 templates.env.globals["cover_url"] = resolve_cover_url
+templates.env.globals["low_quality_label"] = detect_low_quality
 
 
 #----- Shared template context (request, theme metadata) for every page
@@ -250,6 +252,14 @@ async def tools_page(request: Request, _: bool = Depends(require_auth)):
     ctx["userbot_configured"] = botmod.Userbot is not None
     ctx["multi_token_available"] = len(multi_clients) > 1
     return templates.TemplateResponse("tools.html", ctx)
+
+
+#----- Skipped files shell (data comes from /api/admin/skipped)
+async def skipped_files_page(request: Request, _: bool = Depends(require_auth)):
+    ctx = _base_context(request)
+    ctx["current_user"] = get_current_user(request)
+    ctx["skip_channel_set"] = bool(SettingsManager.current().skip_channel)
+    return templates.TemplateResponse("skipped_files.html", ctx)
 
 
 #----- Settings page with current config and database list

@@ -1003,6 +1003,48 @@ document.addEventListener('DOMContentLoaded', sessLoadStatus);
         </label>
     </div>
 
+    <!-- ── Low-quality (CAM/TS) uploads ────────────────────────────────── -->
+    <div class="settings-card">
+        <h2><i class="fa-solid fa-video-slash"></i> Low-Quality Uploads (CAM / TS)</h2>
+        <p style="font-size:0.78rem;color:var(--text-sec);margin-bottom:0.75rem">
+            <i class="fa-solid fa-circle-info"></i>
+            CAM, TS (Telesync), TC (Telecine) and SCR (Screener) files are detected from the caption and file name.
+        </p>
+        <div style="margin-bottom:1rem">
+            <label class="s-label" for="low_quality_upload_mode">Block CAM/TS uploads</label>
+            <select id="low_quality_upload_mode" class="s-input">
+                <option value="off" {% if settings.low_quality_upload_mode not in ("skip", "skip_notify") %}selected{% endif %}>Off — index them like any other file</option>
+                <option value="skip" {% if settings.low_quality_upload_mode == "skip" %}selected{% endif %}>Skip — don't index (moved to the skip channel if set)</option>
+                <option value="skip_notify" {% if settings.low_quality_upload_mode == "skip_notify" %}selected{% endif %}>Skip and notify the owner</option>
+            </select>
+        </div>
+
+        <label class="toggle-wrap" style="margin-bottom:1rem">
+            <input type="checkbox" class="toggle-input" id="low_quality_auto_replace"
+                {% if settings.low_quality_auto_replace %}checked{% endif %}
+                onchange="toggleLowQualityReplace()">
+            <span class="toggle-track"></span>
+            <span class="toggle-label">
+                <strong>Auto-remove CAM/TS when a better copy arrives</strong>
+                <span style="color:var(--text-sec);font-size:0.8rem;display:block">
+                    When a non-CAM/TS file is added for a movie or episode, its CAM/TS copies are removed from the database.
+                </span>
+            </span>
+        </label>
+
+        <label class="toggle-wrap" id="low_quality_auto_replace_delete_file_wrap" style="{% if not settings.low_quality_auto_replace %}display:none{% endif %}">
+            <input type="checkbox" class="toggle-input" id="low_quality_auto_replace_delete_file"
+                {% if settings.low_quality_auto_replace_delete_file %}checked{% endif %}>
+            <span class="toggle-track"></span>
+            <span class="toggle-label">
+                <strong>Also delete the replaced file from Telegram</strong>
+                <span style="color:var(--text-sec);font-size:0.8rem;display:block">
+                    Deletes the removed CAM/TS message from its channel too.
+                </span>
+            </span>
+        </label>
+    </div>
+
     <!-- ── Proxy ───────────────────────────────────────────────────────── -->
     <div class="settings-card">
         <h2><i class="fa-solid fa-network-wired"></i> Proxy Settings</h2>
@@ -1440,6 +1482,12 @@ function toggleMfPwdVisibility() {
     }
 }
 
+function toggleLowQualityReplace() {
+    const on = document.getElementById('low_quality_auto_replace').checked;
+    document.getElementById('low_quality_auto_replace_delete_file_wrap').style.display = on ? '' : 'none';
+    if (!on) document.getElementById('low_quality_auto_replace_delete_file').checked = false;
+}
+
 function toggleSkipDeleteField() {
     const el = document.getElementById('skip_channel');
     const hasChannel = !!(el && (el.dataset.id || extractChannelId(el.value.trim())));
@@ -1776,6 +1824,9 @@ async function saveSettings() {
         announcement_channel:          (function(){const el=document.getElementById('announcement_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
         skip_channel:                  (function(){const el=document.getElementById('skip_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
         delete_on_metadata_fail:       document.getElementById('delete_on_metadata_fail').checked,
+        low_quality_upload_mode:       document.getElementById('low_quality_upload_mode').value,
+        low_quality_auto_replace:      document.getElementById('low_quality_auto_replace').checked,
+        low_quality_auto_replace_delete_file: document.getElementById('low_quality_auto_replace_delete_file').checked,
     };
     const dsEl = document.getElementById('default_streaming');
     if (dsEl) payload.default_streaming = dsEl.checked ? 'userbot' : 'bots';
@@ -1890,6 +1941,11 @@ function renderSettings(s) {
     if (dsEl) dsEl.checked = s.default_streaming === 'userbot';
     document.getElementById('announce_new_content').checked = !!s.announce_new_content;
     document.getElementById('delete_on_metadata_fail').checked = !!s.delete_on_metadata_fail;
+    document.getElementById('low_quality_upload_mode').value =
+        ['skip', 'skip_notify'].includes(s.low_quality_upload_mode) ? s.low_quality_upload_mode : 'off';
+    document.getElementById('low_quality_auto_replace').checked = !!s.low_quality_auto_replace;
+    document.getElementById('low_quality_auto_replace_delete_file').checked = !!s.low_quality_auto_replace_delete_file;
+    toggleLowQualityReplace();
     toggleSubFields();
     toggleGlobalSearchFields();
     toggleAnnouncementFields();

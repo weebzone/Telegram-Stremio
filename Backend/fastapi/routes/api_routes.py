@@ -57,7 +57,7 @@ from Backend.helper.metadata import (
 from Backend.helper.metadata.episode_refresh import refresh_episode_metadata
 from Backend.helper.passwords import hash_password, verify_password
 from Backend.helper.pyro import get_readable_file_size, get_readable_time
-from Backend.helper.scan_manager import dbcheck_manager, duplicate_manager, scan_manager
+from Backend.helper.scan_manager import dbcheck_manager, duplicate_manager, low_quality_manager, scan_manager
 from Backend.helper.session_auth import (
     disconnect_session,
     get_session_status,
@@ -67,7 +67,8 @@ from Backend.helper.session_auth import (
     submit_code,
     submit_password,
 )
-from Backend.helper.settings_manager import SettingsManager
+from Backend.helper.settings_manager import LOW_QUALITY_UPLOAD_MODES, SettingsManager
+from Backend.helper import skipped_files
 from Backend.helper.split_files import strip_part_suffix
 from Backend.helper.subtitles import (
     list_languages,
@@ -1841,7 +1842,7 @@ async def update_settings_api(payload: dict) -> dict:
         del payload["session_secret"]
 
     #----- Type coercion and validation
-    bool_keys = {"replace_mode", "duplicate_protection", "hide_catalog", "subscription", "show_proxy_and_non_proxy_both", "mediaflow_proxy", "announce_new_content", "delete_on_metadata_fail", "better_poster_enabled", "rpdb_enabled", "spatial_poster_enabled", "fanart_enabled", "fanart_shuffle", "fanart_low_res_poster"}
+    bool_keys = {"replace_mode", "duplicate_protection", "hide_catalog", "subscription", "show_proxy_and_non_proxy_both", "mediaflow_proxy", "announce_new_content", "delete_on_metadata_fail", "better_poster_enabled", "rpdb_enabled", "spatial_poster_enabled", "fanart_enabled", "fanart_shuffle", "fanart_low_res_poster", "low_quality_auto_replace", "low_quality_auto_replace_delete_file"}
     for key in bool_keys:
         if key in payload:
             payload[key] = bool(payload[key])
@@ -1873,6 +1874,11 @@ async def update_settings_api(payload: dict) -> dict:
     for key in ("formatter_name", "formatter_description"):
         if key in payload:
             payload[key] = str(payload[key] or "")[:20000]
+
+    if "low_quality_upload_mode" in payload:
+        payload["low_quality_upload_mode"] = str(payload["low_quality_upload_mode"] or "off").strip()
+        if payload["low_quality_upload_mode"] not in LOW_QUALITY_UPLOAD_MODES:
+            raise HTTPException(status_code=400, detail="low_quality_upload_mode must be 'off', 'skip' or 'skip_notify'")
 
     if "default_streaming" in payload and payload["default_streaming"] not in ("bots", "userbot"):
         raise HTTPException(status_code=400, detail="default_streaming must be 'bots' or 'userbot'")
@@ -2380,6 +2386,91 @@ async def purge_duplicates_api(payload: dict | None = None) -> dict:
         raise HTTPException(status_code=400, detail="Provide 'stream_ids' or set 'delete_all'.")
     result = await duplicate_manager.purge(stream_ids, delete_all=delete_all)
     return {"status": "success" if result.get("ok") else "error", **result}
+
+
+#----- ── Low-quality (CAM/TS) cleanup ──
+async def start_low_quality_check_api() -> dict:
+    result = await low_quality_manager.start()
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("message", "Could not start low-quality scan."))
+    return {"status": "success", **result}
+
+
+async def cancel_low_quality_check_api() -> dict:
+    result = await low_quality_manager.cancel()
+    return {"status": "success" if result.get("ok") else "error", **result}
+
+
+async def low_quality_check_status_api() -> dict:
+    return {"status": "success", "data": low_quality_manager.get_status()}
+
+
+#----- Remove the selected low-quality streams; delete_file also deletes their Telegram messages
+async def purge_low_quality_api(payload: dict | None = None) -> dict:
+    payload = payload or {}
+    stream_ids = payload.get("stream_ids")
+    if not isinstance(stream_ids, list) or not stream_ids:
+        raise HTTPException(status_code=400, detail="Provide 'stream_ids'.")
+    result = await low_quality_manager.purge([str(h) for h in stream_ids], delete_file=bool(payload.get("delete_file")))
+    return {"status": "success" if result.get("ok") else "error", **result}
+
+
+#----- Skipped files: list with reason filter / search and counts per reason
+async def list_skipped_api(page: int = 1, per_page: int = 50, reason: str = "", q: str = "") -> dict:
+    data = await skipped_files.list_skipped(page=page, per_page=per_page, reason=reason, q=q)
+    return {"status": "success", **data}
+
+
+async def delete_skipped_api(entry_id: str) -> dict:
+    if not await skipped_files.delete_skipped([entry_id]):
+        raise HTTPException(status_code=404, detail="That skipped file is no longer listed.")
+    return {"status": "success", "deleted": 1}
+
+
+async def bulk_delete_skipped_api(payload: dict | None = None) -> dict:
+    ids = (payload or {}).get("ids")
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(status_code=400, detail="Provide 'ids'.")
+    return {"status": "success", "deleted": await skipped_files.delete_skipped([str(i) for i in ids[:1000]])}
+
+
+async def clear_skipped_api() -> dict:
+    return {"status": "success", "deleted": await skipped_files.clear_skipped()}
+
+
+def _skipped_result(result: dict) -> dict:
+    if result.get("ok"):
+        return {"status": "success", "title": result.get("title"), "media_type": result.get("media_type")}
+    if result.get("error"):
+        raise HTTPException(status_code=result.get("status") or 400, detail=result["error"])
+    return {"status": "failed", "reason": result.get("reason")}
+
+
+#----- Run the original message through the upload path again
+async def retry_skipped_api(entry_id: str) -> dict:
+    return _skipped_result(await skipped_files.retry_skipped(_scan_client(), entry_id))
+
+
+#----- Index the original message under an IMDb (tt...) or TMDB id, optionally as a given episode
+async def fix_skipped_api(entry_id: str, payload: dict | None = None) -> dict:
+    payload = payload or {}
+    raw = str(payload.get("id") or "").strip()
+    default_id = extract_default_id(raw) or (raw if raw.isdigit() and int(raw) > 0 else None)
+    if not default_id:
+        raise HTTPException(status_code=400, detail="Enter an IMDb id (tt1234567), a TMDB id, or an IMDb/TMDB link.")
+
+    force_episode = None
+    season, episode = payload.get("season"), payload.get("episode")
+    if season not in (None, "") or episode not in (None, ""):
+        try:
+            force_episode = (int(season), int(episode))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Season and episode must both be numbers.")
+        if force_episode[0] < 0 or force_episode[1] < 1:
+            raise HTTPException(status_code=400, detail="Season must be 0 or more and episode 1 or more.")
+
+    result = await skipped_files.retry_skipped(_scan_client(), entry_id, override_id=default_id, force_episode=force_episode)
+    return _skipped_result(result)
 
 
 #----- Purge dead links (from last dbcheck, flagged in DB, or a specific set)

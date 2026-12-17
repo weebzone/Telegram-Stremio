@@ -112,6 +112,7 @@
   .file-sub { font-size: .78rem; color: var(--text-sec); }
   .file-actions { display: flex; gap: .25rem; flex-shrink: 0; }
   .q-badge { flex-shrink: 0; min-width: 3.4rem; text-align: center; padding: .2rem .5rem; border-radius: 8px; font-size: .74rem; font-weight: 600; background: var(--card-high); color: var(--text); }
+  .lq-tag { flex-shrink: 0; padding: .15rem .45rem; border-radius: 8px; font-size: .68rem; font-weight: 700; letter-spacing: .03em; background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
   .q-badge.q-4k { background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--primary); }
   .q-badge.q-1080p { background: color-mix(in srgb, var(--info) 15%, transparent); color: var(--info); }
   .icon-act { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 9999px; border: 1px solid transparent; background: transparent; color: var(--text-sec); font-size: .82rem; cursor: pointer; transition: background-color .15s var(--ease), color .15s var(--ease), transform .12s var(--ease); }
@@ -510,6 +511,8 @@
             {% for quality in media_details.telegram|sort(attribute='quality', reverse=true) %}
             <div class="file-row" data-quality-row>
                 <span class="q-badge q-{{ (quality.quality or '')|lower|replace('2160p','4k') }}">{{ quality.quality }}</span>
+                {% set lq_label = low_quality_label(quality.name or '') %}
+                {% if lq_label %}<span class="lq-tag" title="Low-quality release ({{ lq_label }})">{{ lq_label }}</span>{% endif %}
                 <div class="file-main">
                     <p class="file-name" title="{{ quality.name }}">{{ quality.name }}</p>
                     <p class="file-sub">{{ quality.size }}{% if quality.parts %} · {{ quality.parts|length }} parts{% endif %}</p>
@@ -575,6 +578,8 @@
                             {% for quality in episode.telegram|sort(attribute='quality', reverse=true) %}
                             <div class="file-row" data-tv-quality>
                 <span class="q-badge q-{{ (quality.quality or '')|lower|replace('2160p','4k') }}">{{ quality.quality }}</span>
+                {% set lq_label = low_quality_label(quality.name or '') %}
+                {% if lq_label %}<span class="lq-tag" title="Low-quality release ({{ lq_label }})">{{ lq_label }}</span>{% endif %}
                 <div class="file-main">
                     <p class="file-name" title="{{ quality.name }}">{{ quality.name }}</p>
                     <p class="file-sub">{{ quality.size }}{% if quality.parts %} · {{ quality.parts|length }} parts{% endif %}</p>
