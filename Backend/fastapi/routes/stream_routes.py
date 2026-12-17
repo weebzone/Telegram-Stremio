@@ -17,14 +17,14 @@ from Backend.fastapi.security.credentials import require_auth
 from Backend.fastapi.security.tokens import verify_token
 from Backend.helper.bounded import BoundedDict
 from Backend.helper.analytics import client_ip_from, record_stream_start
-from Backend.helper import own_bots
+from Backend.helper import own_bots, thumb_cache
 from Backend.helper.cf_stream import cf_stream_url
 from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS, ByteStreamer, drop_streamer, get_streamer, range_plan
 from Backend.helper.custom_dl import _streamers as _streamer_by_client
 from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.pyro import get_thumb_download_target
 from Backend.helper.settings_manager import SettingsManager
-from Backend.helper.stream_sig import unsigned_id_allowed, verify_stream_sig
+from Backend.helper.stream_sig import library_chat_ids, norm_chat_id, unsigned_id_allowed, verify_stream_sig
 from Backend.helper.utils import track_usage
 from Backend.helper.virtual_dl import resolve_virtual_parts, virtual_stream_generator
 from Backend.helper.zip_stream import resolve_zip_entry
@@ -205,39 +205,77 @@ def _build_stream_headers(mime_type, file_name, req_length, range_header, start,
 
 _thumb_cache = BoundedDict(200)
 _THUMB_CACHE_TTL = 3600
+#----- Failed lookups are remembered too, so repeated bad ids don't hit Telegram every time
+_thumb_miss = BoundedDict(2000)
+_THUMB_MISS_TTL = 600
+#----- Telegram fetches (cache misses) per client IP, and at most a few at once for everyone
+_THUMB_FETCH_WINDOW = 60
+_THUMB_FETCH_MAX = 60
+_thumb_fetches = BoundedDict(5000)
+_thumb_fetch_sem = asyncio.Semaphore(4)
 
 
-#----- Serve a Telegram video/document thumbnail (public, used as artwork)
+def _thumb_rate_limited(ip: str) -> bool:
+    now = time.time()
+    recent = [t for t in _thumb_fetches.get(ip, []) if now - t < _THUMB_FETCH_WINDOW]
+    if len(recent) >= _THUMB_FETCH_MAX:
+        _thumb_fetches[ip] = recent
+        return True
+    _thumb_fetches[ip] = recent + [now]
+    return False
+
+
+def _thumb_miss_set(id: str, status: int, detail: str) -> None:
+    _thumb_miss[id] = (status, detail, time.time() + _THUMB_MISS_TTL)
+
+
+#----- Serve a Telegram video/document thumbnail (public, used as artwork).
+#----- Only messages in library channels; misses cached; Telegram fetches rate limited per IP.
 @router.get("/thumb/{id}")
-async def thumb_handler(id: str):
+async def thumb_handler(request: Request, id: str):
     now = time.time()
     cached = _thumb_cache.get(id)
     if cached and now < cached[1]:
         data = cached[0]
+    elif (disk := await thumb_cache.get(id)) is not None:
+        data = disk
+        _thumb_cache[id] = (data, now + _THUMB_CACHE_TTL)
     else:
+        missed = _thumb_miss.get(id)
+        if missed and now < missed[2]:
+            raise HTTPException(status_code=missed[0], detail=missed[1])
         try:
             decoded = await decode_string(id)
-            chat_id = int(f"-100{decoded['chat_id']}")
+            chat_norm = norm_chat_id(decoded["chat_id"])
+            chat_id = int(f"-100{chat_norm}")
             msg_id = int(decoded["msg_id"])
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid thumbnail id")
+        if chat_norm not in library_chat_ids():
+            raise HTTPException(status_code=404, detail="Thumbnail unavailable")
         if not multi_clients:
             raise HTTPException(status_code=503, detail="No client available")
+        if _thumb_rate_limited(client_ip_from(request)):
+            raise HTTPException(status_code=429, detail="Too many thumbnail requests", headers={"Retry-After": "30"})
         client = multi_clients[select_best_client(0)]
         try:
-            message = await client.get_messages(chat_id, msg_id)
-            target = get_thumb_download_target(message)
-            if not target:
-                raise HTTPException(status_code=404, detail="No thumbnail")
-            file_id = getattr(target, "file_id", None) or target
-            buf = await client.download_media(file_id, in_memory=True)
-            data = buf.getvalue()
+            async with _thumb_fetch_sem:
+                message = await client.get_messages(chat_id, msg_id)
+                target = get_thumb_download_target(message)
+                if not target:
+                    _thumb_miss_set(id, 404, "No thumbnail")
+                    raise HTTPException(status_code=404, detail="No thumbnail")
+                file_id = getattr(target, "file_id", None) or target
+                buf = await client.download_media(file_id, in_memory=True)
+                data = buf.getvalue()
         except HTTPException:
             raise
         except Exception as e:
             LOGGER.warning(f"[THUMB] fetch failed for {id}: {e}")
+            _thumb_miss_set(id, 404, "Thumbnail unavailable")
             raise HTTPException(status_code=404, detail="Thumbnail unavailable")
         _thumb_cache[id] = (data, now + _THUMB_CACHE_TTL)
+        await thumb_cache.put(id, data)
 
     return PlainResponse(
         content=data,
@@ -265,16 +303,45 @@ def _enforce_token_access(token_data: dict) -> None:
         raise HTTPException(status_code=403, detail=f"{str(token_data['limit_exceeded']).capitalize()} data limit reached")
 
 
-#----- Serve a subtitle file fully in-memory (files are small)
+#----- Only ids stored as subtitles (tracking.subtitles) are served; cached briefly
+_SUBTITLE_MAX_BYTES = 10 * 1024 * 1024
+_known_subs = BoundedDict(5000)
+_KNOWN_SUB_TTL = 600
+
+
+async def _is_stored_subtitle(chat_norm: str, msg_id: int) -> bool:
+    key = (chat_norm, msg_id)
+    now = time.time()
+    hit = _known_subs.get(key)
+    if hit and now < hit[1]:
+        return hit[0]
+    try:
+        found = bool(await db.dbs["tracking"]["subtitles"].find_one(
+            {"chat_id": int(chat_norm), "msg_id": int(msg_id)}, {"_id": 1}
+        ))
+    except Exception as e:
+        LOGGER.warning(f"[SUBTITLE] lookup failed: {e}")
+        return False
+    _known_subs[key] = (found, now + _KNOWN_SUB_TTL)
+    return found
+
+
+#----- Serve a subtitle file fully in-memory (only small, stored subtitle files)
 @router.get("/sub/{token}/{id}/{name}")
 async def subtitle_handler(token: str, id: str, name: str, token_data: dict = Depends(verify_token)):
     _enforce_token_access(token_data)
     try:
         decoded = await decode_string(id)
-        chat_id = int(f"-100{decoded['chat_id']}")
+        if not isinstance(decoded, dict) or decoded.get("global") or "parts" in decoded:
+            raise ValueError("not a subtitle id")
+        chat_norm = norm_chat_id(decoded["chat_id"])
+        chat_id = int(f"-100{chat_norm}")
         msg_id = int(decoded["msg_id"])
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid subtitle id")
+
+    if not await _is_stored_subtitle(chat_norm, msg_id):
+        raise HTTPException(status_code=404, detail="Subtitle not found")
 
     if not multi_clients:
         raise HTTPException(status_code=503, detail="No client available")
@@ -282,8 +349,14 @@ async def subtitle_handler(token: str, id: str, name: str, token_data: dict = De
     client = multi_clients[select_best_client(0)]
     try:
         message = await client.get_messages(chat_id, msg_id)
+        media = getattr(message, "document", None)
+        size = getattr(media, "file_size", None) or 0
+        if not media or size > _SUBTITLE_MAX_BYTES:
+            raise HTTPException(status_code=404, detail="Subtitle unavailable")
         buf = await client.download_media(message, in_memory=True)
         data = buf.getvalue()
+    except HTTPException:
+        raise
     except Exception as e:
         LOGGER.warning(f"[SUBTITLE] fetch failed for {id}: {e}")
         raise HTTPException(status_code=404, detail="Subtitle unavailable")

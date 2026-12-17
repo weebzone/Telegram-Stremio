@@ -11,3 +11,6 @@ log.txt
 test.py
 config.env
 *.pyc
+
+# thumbnail disk cache (THUMB_CACHE_DIR default)
+Backend/helper/.thumb_cache/
