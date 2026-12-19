@@ -16,6 +16,13 @@ from Backend.fastapi.routes.api_routes import (
     add_subscription_plan_api,
     apply_media_rescan_api,
     assign_plan_api,
+    cancel_language_fix_api,
+    cancel_wrong_match_scan_api,
+    clear_media_review_api,
+    language_fix_status_api,
+    start_language_fix_api,
+    start_wrong_match_scan_api,
+    wrong_match_scan_status_api,
     auto_catalog_sync_status_api,
     auto_sync_custom_catalogs_api,
     cancel_dbcheck_api,
@@ -318,8 +325,8 @@ async def admin_dashboard(request: Request, _: bool = Depends(require_auth)):
     return await admin_dashboard_page(request, _)
 
 @app.get("/media/manage", response_class=HTMLResponse)
-async def media_management(request: Request, media_type: str = "movie", custom: bool = False, _: bool = Depends(require_auth)):
-    return await media_management_page(request, media_type, custom, _)
+async def media_management(request: Request, media_type: str = "movie", custom: bool = False, review: bool = False, _: bool = Depends(require_auth)):
+    return await media_management_page(request, media_type, custom, _, review=review)
 
 @app.get("/catalogs", response_class=HTMLResponse)
 async def custom_catalogs(request: Request, _: bool = Depends(require_auth)):
@@ -336,9 +343,10 @@ async def list_media(
     page_size: int = Query(24, ge=1, le=100),
     search: str = Query("", max_length=100),
     custom: bool = Query(False),
+    review: bool = Query(False),
     _: bool = Depends(require_auth)
 ):
-    return await list_media_api(media_type, page, page_size, search, custom)
+    return await list_media_api(media_type, page, page_size, search, custom, review)
 
 @app.delete("/api/media/delete")
 async def delete_media(tmdb_id: int, db_index: int, media_type: str, _: bool = Depends(require_auth)):
@@ -573,6 +581,11 @@ async def apply_media_rescan(
 @app.post("/api/media/tag")
 async def tag_media(tmdb_id: int, db_index: int, media_type: str, _: bool = Depends(require_auth)):
     return await tag_media_api(tmdb_id, db_index, media_type)
+
+#----- "Match is correct" on a title flagged for review
+@app.post("/api/media/review/clear")
+async def clear_media_review(tmdb_id: int, db_index: int, media_type: str, _: bool = Depends(require_auth)):
+    return await clear_media_review_api(tmdb_id, db_index, media_type)
 
 
 #----- Manual add (custom movie/tv/season/episode/stream)
@@ -918,6 +931,31 @@ async def tools_low_quality_status(_: bool = Depends(require_auth)):
 @app.post("/api/admin/tools/low-quality/purge")
 async def tools_low_quality_purge(payload: dict | None = None, _: bool = Depends(require_auth)):
     return await purge_low_quality_api(payload)
+
+#----- Wrong-match scan and language data fix (flags / refreshes stored metadata)
+@app.post("/api/admin/tools/wrong-matches/start")
+async def tools_wrong_matches_start(_: bool = Depends(require_auth)):
+    return await start_wrong_match_scan_api()
+
+@app.post("/api/admin/tools/wrong-matches/cancel")
+async def tools_wrong_matches_cancel(_: bool = Depends(require_auth)):
+    return await cancel_wrong_match_scan_api()
+
+@app.get("/api/admin/tools/wrong-matches/status")
+async def tools_wrong_matches_status(_: bool = Depends(require_auth)):
+    return await wrong_match_scan_status_api()
+
+@app.post("/api/admin/tools/fix-language/start")
+async def tools_fix_language_start(_: bool = Depends(require_auth)):
+    return await start_language_fix_api()
+
+@app.post("/api/admin/tools/fix-language/cancel")
+async def tools_fix_language_cancel(_: bool = Depends(require_auth)):
+    return await cancel_language_fix_api()
+
+@app.get("/api/admin/tools/fix-language/status")
+async def tools_fix_language_status(_: bool = Depends(require_auth)):
+    return await language_fix_status_api()
 
 #----- Skipped files (not indexed: no match, CAM/TS, bad name...)
 @app.get("/admin/skipped", response_class=HTMLResponse)

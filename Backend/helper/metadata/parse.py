@@ -8,6 +8,7 @@ import PTN
 from guessit import guessit as _guessit
 
 from Backend.helper.metadata.common import COMBINED_EPISODE_BASE, COMBINED_SEASON, first
+from Backend.helper.metadata.hints import TITLE_NOISE_WORDS, detect_hints, strip_title_noise
 from Backend.helper.split_files import parse_combined_episodes, parse_split_info, strip_part_suffix
 from Backend.logger import LOGGER
 
@@ -27,7 +28,65 @@ _EXPLICIT_NXNN_RE = re.compile(r"(?i)\b\d{1,2}x\d{2,3}\b")
 _EXPLICIT_SEASON_WORD_RE = re.compile(r"(?i)\b(?:season|series)\s*0*\d{1,2}\b")
 
 
+#----- Channel / site prefixes in front of the real title:
+#----- "@Webseries Mirzapur ...", "[Telegram@MoviesHub] Jawan ...", "www.1TamilMV.xyz - Leo ..."
+_PREFIX_SEP = r"(?:\s*[-–—_:|~.]+\s*|\s+)"
+_LEADING_PREFIX_RES = (
+    re.compile(rf"^\s*@[A-Za-z0-9_]{{3,}}{_PREFIX_SEP}"),
+    re.compile(rf"^\s*[\[({{][^\])}}]{{0,60}}?(?:@|telegram|t\.me/)[^\])}}]{{0,60}}[\])}}]{_PREFIX_SEP}?", re.I),
+    re.compile(rf"^\s*\[?www\.[\w-]+(?:\.[\w-]+)*\.[a-z]{{2,6}}\]?{_PREFIX_SEP}", re.I),
+)
+
+
+def strip_name_prefixes(name: str) -> str:
+    out = name or ""
+    for _ in range(3):
+        before = out
+        for rx in _LEADING_PREFIX_RES:
+            stripped = rx.sub("", out, count=1)
+            #----- Keep the prefix when nothing title-like would be left behind
+            if stripped != out and re.search(r"[A-Za-z]{2,}", stripped):
+                out = stripped
+        if out == before:
+            break
+    return out
+
+
+#----- TV markers that end a title: S01E01, S01, E01, 1x01, Season/Episode words
+_TV_MARKER_TOKEN_RE = re.compile(r"(?i)^(?:s\d{1,2}(?:e\d{1,4})?|e(?:p)?\d{1,4}|\d{1,2}x\d{2,3}|season|episode|series)$")
+_YEARISH_RE = re.compile(r"^(?:19|20)\d{2}$")
+_TITLE_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z'&]*$")
+_YEAR_SPAN_NOISE = TITLE_NOISE_WORDS | {"us", "uk", "au", "nz", "ca", "in", "complete", "web", "webrip", "hdtv"}
+
+
+#----- "Scam.1992.The.Harshad.Mehta.Story.S01E01": PTN reads title "Scam" + year 1992, but the words
+#----- between that "year" and the SxxExx marker are still title. Fold them back in and drop the year.
+def _merge_year_into_title(name: str, parsed: dict) -> None:
+    title, year = parsed.get("title"), parsed.get("year")
+    if not title or not year or isinstance(year, list):
+        return
+    toks = [t for t in re.split(r"[\s._]+", re.sub(r"\.[A-Za-z0-9]{2,4}$", "", name)) if t and t not in "-–—"]
+    title_toks = [t.lower() for t in re.split(r"[\s._]+", title) if t]
+    n = len(title_toks)
+    if [t.lower() for t in toks[:n]] != title_toks or len(toks) <= n or toks[n] != str(year):
+        return
+    span = []
+    for tok in toks[n + 1:]:
+        if _TV_MARKER_TOKEN_RE.match(tok):
+            break
+        if not _TITLE_WORD_RE.match(tok) or _YEARISH_RE.match(tok):
+            return
+        span.append(tok)
+    else:
+        return
+    if not any(t.lower() not in _YEAR_SPAN_NOISE for t in span):
+        return
+    parsed["title"] = " ".join([title, str(year), *span])
+    parsed["year"] = None
+
+
 def parse_media_name(name: str) -> dict:
+    name = strip_name_prefixes(name)
     try:
         ptn = PTN.parse(name) or {}
     except Exception as e:
@@ -42,10 +101,12 @@ def parse_media_name(name: str) -> dict:
         "quality": ptn.get("resolution"),
         "excess": ptn.get("excess"),
     }
+    g_language = None
 
     if _guessit:
         try:
             g = _guessit(name)
+            g_language = g.get("language")
             parsed["title"] = parsed["title"] or first(g.get("title"))
             parsed["year"] = parsed["year"] or first(g.get("year"))
 
@@ -85,6 +146,16 @@ def parse_media_name(name: str) -> dict:
     except (TypeError, ValueError):
         pass
 
+    if parsed["title"]:
+        parsed["title"] = strip_title_noise(str(parsed["title"]))
+        if parsed["season"] is not None or parsed["episode"] is not None:
+            _merge_year_into_title(name, parsed)
+
+    languages, platforms = detect_hints(name, parsed["title"] or "", ptn.get("language"), g_language)
+    parsed["languages"] = languages
+    parsed["platforms"] = platforms
+    #----- Name with channel/site prefixes removed (used for episode-number detection)
+    parsed["clean_name"] = name
     return parsed
 
 

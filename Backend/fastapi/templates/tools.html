@@ -590,6 +590,67 @@
         </div>
     </div>
 
+    <div class="tool-card">
+        <div class="flex items-center justify-between flex-wrap gap-2">
+            <h2 style="margin-bottom:0"><i class="fa-solid fa-triangle-exclamation"></i> Wrong Matches</h2>
+            <span id="wm-status-pill" class="status-pill status-idle">Idle</span>
+        </div>
+
+        <p class="hint mt-3 mb-4">
+            Check the library for titles that were probably matched to the wrong movie/show (placeholder episode names,
+            Indian files on a same-name foreign title, file year far from the stored year). Found titles get a
+            <b>Needs review</b> flag; nothing is changed or hidden. Titles you confirmed or re-matched by hand are skipped.
+        </p>
+
+        <div class="stat-grid mb-4">
+            <div class="stat-box"><div class="v" id="wm-scanned">0</div><div class="l">Titles scanned</div></div>
+            <div class="stat-box"><div class="v" style="color:var(--warn)" id="wm-changed">0</div><div class="l">Newly flagged</div></div>
+            <div class="stat-box"><div class="v" id="wm-skipped">0</div><div class="l">Skipped</div></div>
+        </div>
+        <div class="progress-track mb-3"><div class="progress-fill" id="wm-bar"></div></div>
+
+        <div class="flex items-center gap-2 flex-wrap mb-2">
+            <button class="btn btn-primary" id="wm-start-btn" onclick="startReviewJob('wm')">
+                <i class="fa-solid fa-magnifying-glass"></i> Scan for wrong matches
+            </button>
+            <button class="btn btn-danger" id="wm-cancel-btn" onclick="cancelReviewJob('wm')" disabled>
+                <i class="fa-solid fa-stop"></i> Stop
+            </button>
+            <a class="btn" href="/media/manage?media_type=tv&review=1"><i class="fa-solid fa-list"></i> TV needing review</a>
+            <a class="btn" href="/media/manage?media_type=movie&review=1"><i class="fa-solid fa-list"></i> Movies needing review</a>
+        </div>
+        <div id="wm-current" class="text-sm mb-2" style="color:var(--text-sec)">No scan running</div>
+        <div class="dead-list" id="wm-list" style="max-height:320px"></div>
+
+        <hr class="divider">
+
+        <div class="flex items-center justify-between flex-wrap gap-2">
+            <h2 style="margin-bottom:0;font-size:1rem"><i class="fa-solid fa-language"></i> Fix language data</h2>
+            <span id="fl-status-pill" class="status-pill status-idle">Idle</span>
+        </div>
+        <p class="hint mt-3 mb-4">
+            For titles stored as English/unknown language although their files are Indian-only, or with no release year,
+            refresh language, country and year from TMDB (by IMDb id) and re-run auto catalog tagging.
+            Ids and every other field stay as they are; safe to run again.
+        </p>
+        <div class="stat-grid mb-4">
+            <div class="stat-box"><div class="v" id="fl-scanned">0</div><div class="l">Titles scanned</div></div>
+            <div class="stat-box"><div class="v" style="color:var(--ok)" id="fl-changed">0</div><div class="l">Fixed</div></div>
+            <div class="stat-box"><div class="v" id="fl-skipped">0</div><div class="l">Not on TMDB</div></div>
+        </div>
+        <div class="progress-track mb-3"><div class="progress-fill" id="fl-bar"></div></div>
+        <div class="flex items-center gap-2 flex-wrap mb-2">
+            <button class="btn btn-primary" id="fl-start-btn" onclick="startReviewJob('fl')">
+                <i class="fa-solid fa-wand-magic-sparkles"></i> Fix language data
+            </button>
+            <button class="btn btn-danger" id="fl-cancel-btn" onclick="cancelReviewJob('fl')" disabled>
+                <i class="fa-solid fa-stop"></i> Stop
+            </button>
+        </div>
+        <div id="fl-current" class="text-sm mb-2" style="color:var(--text-sec)">Not running</div>
+        <div class="dead-list" id="fl-list" style="max-height:320px"></div>
+    </div>
+
 </div>
 
 <script>
@@ -1743,6 +1804,75 @@ function escapeHtmlAttr(str) {
     return String(str || '').replace(/&/g,'&amp;').replace(/"/g,'&quot;');
 }
 
+/* ─────────────── Wrong matches / language fix ─────────────── */
+const REVIEW_JOBS = {
+    wm: { url: '/api/admin/tools/wrong-matches', name: 'Wrong-match scan', done: n => `Done — ${n} title(s) flagged for review.`, timer: null },
+    fl: { url: '/api/admin/tools/fix-language', name: 'Language fix', done: n => `Done — ${n} title(s) updated.`, timer: null },
+};
+
+async function startReviewJob(key) {
+    const job = REVIEW_JOBS[key];
+    try {
+        const res = await fetch(`${job.url}/start`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+            showToast(`${job.name} started.`, 'success', job.name);
+            pollReviewJob(key, true);
+        } else {
+            showToast(data.detail || 'Could not start.', 'error', 'Error');
+        }
+    } catch (e) { showToast('Network error.', 'error', 'Error'); }
+}
+
+async function cancelReviewJob(key) {
+    const job = REVIEW_JOBS[key];
+    try {
+        const res = await fetch(`${job.url}/cancel`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        showToast(data.message || 'Stop requested.', data.ok ? 'info' : 'error', job.name);
+    } catch (e) { showToast('Network error.', 'error', 'Error'); }
+}
+
+async function pollReviewJob(key, keepPolling = false) {
+    const job = REVIEW_JOBS[key];
+    try {
+        const res = await fetch(`${job.url}/status`);
+        const data = await res.json();
+        const s = data.data || {};
+        renderReviewJob(key, s);
+        if ((s.is_running || keepPolling) && !job.timer) {
+            job.timer = setInterval(() => pollReviewJob(key), 1500);
+        }
+        if (!s.is_running && job.timer && !keepPolling) { clearInterval(job.timer); job.timer = null; }
+    } catch (e) { /* ignore */ }
+}
+
+function renderReviewJob(key, s) {
+    const job = REVIEW_JOBS[key];
+    const status = s.status || 'idle';
+    const pill = document.getElementById(`${key}-status-pill`);
+    pill.className = 'status-pill status-' + status;
+    pill.textContent = status.charAt(0).toUpperCase() + status.slice(1);
+    setText(`${key}-scanned`, s.scanned || 0);
+    setText(`${key}-changed`, s.changed || 0);
+    setText(`${key}-skipped`, s.skipped || 0);
+    document.getElementById(`${key}-bar`).style.width = (s.is_running ? (s.progress || 0) : (status === 'completed' ? 100 : 0)) + '%';
+    document.getElementById(`${key}-start-btn`).disabled = !!s.is_running;
+    document.getElementById(`${key}-cancel-btn`).disabled = !s.is_running;
+    document.getElementById(`${key}-current`).textContent =
+        s.is_running ? `Working… ${s.scanned || 0} of ${s.total || 0} titles (${s.elapsed || ''})` :
+        status === 'completed' ? job.done(s.changed || 0) :
+        status === 'cancelled' ? 'Stopped.' :
+        status === 'error' ? `Failed: ${s.error || 'unknown error'}` : 'Not running';
+    const entries = (s.entries || []).slice().reverse();
+    document.getElementById(`${key}-list`).innerHTML = entries.length ? entries.map(e => {
+        const href = `/media/edit?tmdb_id=${encodeURIComponent(e.tmdb_id)}&db_index=${encodeURIComponent(e.db_index)}&media_type=${encodeURIComponent(e.media_type)}`;
+        return `<div class="dead-row"><a href="${escapeHtmlAttr(href)}" class="font-semibold">${escapeHtml(e.title)}${e.year ? ' (' + escapeHtml(String(e.year)) + ')' : ''}</a>
+            <span class="status-pill status-idle" style="margin-left:.4rem">${e.media_type === 'tv' ? 'TV' : 'Movie'}</span>
+            <div class="text-xs" style="color:var(--text-sec)">${escapeHtml(e.text || '')}</div></div>`;
+    }).join('') : '';
+}
+
 /* ─────────────── Init ─────────────── */
 loadManualSession();
 loadChannels();
@@ -1762,6 +1892,8 @@ pollLowQuality().then(() => {
     const pill = document.getElementById('lq-status-pill');
     if (pill.classList.contains('status-running')) startLowQualityPolling(1500);
 });
+pollReviewJob('wm');
+pollReviewJob('fl');
 </script>
 
 {% endblock %}

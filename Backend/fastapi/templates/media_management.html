@@ -17,13 +17,16 @@
     <section class="flex flex-col md:flex-row md:items-center gap-3 mb-6">
         <div class="flex items-center gap-2 shrink-0">
         <div class="seg shrink-0" role="tablist">
-            <a href="/media/manage?media_type=movie{% if custom %}&custom=1{% endif %}" role="tab" aria-selected="{{ 'true' if media_type == 'movie' else 'false' }}"><i class="fa-solid fa-film"></i>Movies</a>
-            <a href="/media/manage?media_type=tv{% if custom %}&custom=1{% endif %}" role="tab" aria-selected="{{ 'true' if media_type == 'tv' else 'false' }}"><i class="fa-solid fa-tv"></i>TV shows</a>
+            <a href="/media/manage?media_type=movie{% if custom %}&custom=1{% endif %}{% if review %}&review=1{% endif %}" role="tab" aria-selected="{{ 'true' if media_type == 'movie' else 'false' }}"><i class="fa-solid fa-film"></i>Movies</a>
+            <a href="/media/manage?media_type=tv{% if custom %}&custom=1{% endif %}{% if review %}&review=1{% endif %}" role="tab" aria-selected="{{ 'true' if media_type == 'tv' else 'false' }}"><i class="fa-solid fa-tv"></i>TV shows</a>
         </div>
         <label class="chip-toggle shrink-0">
-            <input type="checkbox" class="sr-only" {% if custom %}checked{% endif %}
-                   onchange="window.location.href='/media/manage?media_type={{ media_type }}' + (this.checked ? '&custom=1' : '')">
+            <input type="checkbox" class="sr-only" id="filter-custom" {% if custom %}checked{% endif %} onchange="applyListFilters()">
             <i class="fa-solid fa-star text-xs"></i> Custom
+        </label>
+        <label class="chip-toggle shrink-0" title="Only titles whose automatic match is uncertain">
+            <input type="checkbox" class="sr-only" id="filter-review" {% if review %}checked{% endif %} onchange="applyListFilters()">
+            <i class="fa-solid fa-triangle-exclamation text-xs"></i> Needs review
         </label>
         </div>
         <div class="relative flex-1 min-w-0">
@@ -113,6 +116,14 @@
     let isLoading = false;
     const mediaType = '{{ media_type }}';
     const isCustom = {{ 'true' if custom else 'false' }};
+    const isReview = {{ 'true' if review else 'false' }};
+
+    function applyListFilters() {
+        const params = new URLSearchParams({ media_type: mediaType });
+        if (document.getElementById('filter-custom').checked) params.set('custom', '1');
+        if (document.getElementById('filter-review').checked) params.set('review', '1');
+        window.location.href = `/media/manage?${params.toString()}`;
+    }
 
     const PAGE_SIZE = 30;
 
@@ -147,6 +158,7 @@
         const params = new URLSearchParams();
         params.set('media_type', mediaType);
         if (isCustom) params.set('custom', '1');
+        if (isReview) params.set('review', '1');
         if (page > 1) params.set('page', page);
         if (search) params.set('search', search);
         history.replaceState(null, '', `${location.pathname}?${params.toString()}`);
@@ -161,7 +173,7 @@
         syncPageUrl(page, search);
 
         try {
-            const url = `/api/media/list?media_type=${mediaType}&page=${page}&page_size=${PAGE_SIZE}&search=${encodeURIComponent(search)}&custom=${isCustom ? 1 : 0}`;
+            const url = `/api/media/list?media_type=${mediaType}&page=${page}&page_size=${PAGE_SIZE}&search=${encodeURIComponent(search)}&custom=${isCustom ? 1 : 0}&review=${isReview ? 1 : 0}`;
             const response = await fetch(url, {
                 method: 'GET',
                 credentials: 'same-origin',
@@ -254,6 +266,13 @@
             .replace(/(images\.metahub\.space\/poster\/)(?:medium|large)\//, '$1small/');
     }
 
+    function reviewBadge(item) {
+        const review = item.needs_review;
+        if (!review || item.review_ok) return '';
+        const reason = ((review.reasons || [])[0] || {}).text || 'Uncertain match';
+        return `<span class="m-review" title="${escapeHtml(reason)}">⚠️ Needs Review</span>`;
+    }
+
     function createMediaCard(item, idx = 0) {
         const title = escapeHtml(item.title || item.name || 'Unknown title');
         const year = escapeHtml(item.release_year || '');
@@ -268,6 +287,7 @@
                 <span class="m-fallback"><i class="fa-solid ${mediaType === 'movie' ? 'fa-film' : 'fa-tv'}"></i></span>
                 ${item.rating ? `<span class="m-rating">★ ${parseFloat(item.rating).toFixed(1)}</span>` : ''}
                 ${Number(item.tmdb_id) < 0 ? '<span class="m-custom"><i class="fa-solid fa-star"></i> Custom</span>' : ''}
+                ${reviewBadge(item)}
                 ${mediaBadges(item)}
             </a>
             <button onclick="deleteMedia(this)" data-tmdb-id="${escapeHtml(item.tmdb_id)}" data-db-index="${escapeHtml(item.db_index ?? '')}" data-title="${title}"
@@ -965,6 +985,7 @@
     .m-rating, .m-custom, .q-chip { position: absolute; z-index: 2; padding: 2px 7px; border-radius: 99px; font-size: .72rem; line-height: 1.4; color: #fff; background: rgba(0,0,0,.72); }
     .m-rating { top: 6px; right: 6px; font-size: .66rem; padding: 1px 6px; }
     .m-custom { bottom: 6px; right: 6px; background: var(--primary); color: var(--on-primary); }
+    .m-review { position: absolute; z-index: 2; top: 6px; left: 6px; padding: 1px 6px; border-radius: 99px; font-size: .64rem; line-height: 1.4; font-weight: 600; color: #1f1300; background: #fbbf24; }
     .q-chip { position: static; font-size: .62rem; padding: 1px 6px; }
     .m-poster > div { z-index: 2; }
 </style>

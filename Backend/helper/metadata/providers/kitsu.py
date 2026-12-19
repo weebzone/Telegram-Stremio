@@ -59,6 +59,13 @@ def _fuzzy(a: str, b: str) -> float:
         return 0.0
 
 
+#----- Abbreviations / slugs are loose alternate names (Kitsu lists "Demon Slayer" as an abbreviation of
+#----- "Onigiri"), so they score a little below a real title. "Title: Subtitle" also matches its main part.
+_SUBTITLE_WEIGHT = 0.98
+_ABBREVIATION_WEIGHT = 0.95
+_SUBTITLE_SPLIT_RE = re.compile(r"\s*(?::|\s[-–—]\s)\s*")
+
+
 def _title_score(query: str, attrs: dict) -> float:
     """Score against every Kitsu title variant + abbreviations (alias-aware)."""
     from Backend.helper.metadata.common import score_candidate_aliases
@@ -70,19 +77,26 @@ def _title_score(query: str, attrs: dict) -> float:
         or titles.get("ja_jp")
         or ""
     )
-    aliases = []
-    aliases.extend(titles.values() if isinstance(titles, dict) else [])
-    aliases.extend(attrs.get("abbreviatedTitles") or [])
+    names = list(titles.values()) if isinstance(titles, dict) else []
+    kw = {"year_reliable": False, "year_lower_bound": True}
+    score = score_candidate_aliases(query, None, primary, 0, aliases=names, **kw)
+
+    heads = []
+    for name in [primary, *names]:
+        head = _SUBTITLE_SPLIT_RE.split(str(name or ""), maxsplit=1)[0].strip()
+        if head and head.lower() != str(name).strip().lower():
+            heads.append(head)
+    if heads:
+        score = max(score, _SUBTITLE_WEIGHT * score_candidate_aliases(query, None, heads[0], 0, aliases=heads, **kw))
+
+    loose = list(attrs.get("abbreviatedTitles") or [])
     # slug as last-resort alias (e.g. one-piece -> one piece)
     slug = attrs.get("slug")
     if slug:
-        aliases.append(str(slug).replace("-", " "))
-    return score_candidate_aliases(
-        query, None, primary, 0,
-        aliases=aliases,
-        year_reliable=False,
-        year_lower_bound=True,
-    )
+        loose.append(str(slug).replace("-", " "))
+    if loose:
+        score = max(score, _ABBREVIATION_WEIGHT * score_candidate_aliases(query, None, loose[0], 0, aliases=loose, **kw))
+    return score
 
 
 def _season_queries(title: str, season: Optional[int]) -> List[str]:

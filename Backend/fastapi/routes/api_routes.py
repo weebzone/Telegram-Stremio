@@ -58,6 +58,7 @@ from Backend.helper.metadata.episode_refresh import refresh_episode_metadata
 from Backend.helper.passwords import hash_password, verify_password
 from Backend.helper.pyro import get_readable_file_size, get_readable_time
 from Backend.helper.scan_manager import dbcheck_manager, duplicate_manager, low_quality_manager, scan_manager
+from Backend.helper.match_review import language_fix_job, mark_manual, mark_review_ok, wrong_match_scan
 from Backend.helper.session_auth import (
     disconnect_session,
     get_session_status,
@@ -163,12 +164,17 @@ async def list_media_api(
     page: int = Query(1, ge=1),
     page_size: int = Query(24, ge=1, le=100),
     search: str = Query("", max_length=100),
-    custom: bool = Query(False)
+    custom: bool = Query(False),
+    review: bool = Query(False),
 ):
     try:
         key = "movies" if media_type == "movie" else "tv_shows"
         #----- Custom (manually added) titles carry a negative synthetic tmdb_id
-        extra_filter = {"tmdb_id": {"$lt": 0}} if custom else None
+        extra_filter = {"tmdb_id": {"$lt": 0}} if custom else {}
+        #----- "Needs review": only titles flagged as an uncertain match
+        if review:
+            extra_filter["needs_review"] = {"$exists": True, "$ne": None}
+        extra_filter = extra_filter or None
         if search:
             result = await db.search_documents(search, page, page_size, extra_filter=extra_filter, media_type=media_type)
             total = result["total_count"]
@@ -257,10 +263,17 @@ async def update_media_api(
                 except (ValueError, TypeError):
                     pass
         update_data = {k: v for k, v in update_data.items() if v != ""}
+        #----- Review flags are only changed through their own endpoints
+        for key in ("needs_review", "review_ok", "manual_match_at", "manually_edited_at", "manual_add_at"):
+            update_data.pop(key, None)
         if "title" in update_data:
             update_data["title_english"] = update_data["title"]
+        before = await db.get_document(media_type, tmdb_id, db_index) or {}
         result = await db.update_document(media_type, tmdb_id, db_index, update_data)
         if result:
+            #----- A hand-corrected title/year is a manual fix: the wrong-match scan leaves it alone
+            if any(k in update_data and update_data[k] != before.get(k) for k in ("title", "release_year")):
+                await mark_manual(db, media_type, tmdb_id, db_index, field="manually_edited_at")
             return {"message": "Media updated successfully"}
         else:
             raise HTTPException(status_code=404, detail="Media not found or no changes made")
@@ -1070,7 +1083,13 @@ async def apply_media_rescan_api(request: Request, tmdb_id: str | int, db_index:
 
     if not updated_doc:
         raise HTTPException(status_code=500, detail="Failed to replace media metadata.")
+    #----- A person chose this match: clear any review flag and never auto-flag it again
+    await mark_manual(db, media_type, updated_doc.get("tmdb_id"), updated_doc.get("db_index", db_index))
+    updated_doc.pop("needs_review", None)
+    updated_doc["review_ok"] = True
     asyncio.create_task(retag_media(_scan_client(), media_type, updated_doc))
+    #----- Language / OTT catalogs for the new match (held back while it was flagged)
+    start_single_media_catalog_sync(db, tmdb_id=updated_doc.get("tmdb_id"), media_type=media_type)
 
     return {
         "success": True,
@@ -1080,6 +1099,49 @@ async def apply_media_rescan_api(request: Request, tmdb_id: str | int, db_index:
         "media_type": media_type,
         "data": updated_doc,
 }
+
+
+#----- "Match is correct": clear the review flag and never flag this title again
+async def clear_media_review_api(tmdb_id: str | int, db_index: int, media_type: str):
+    if media_type not in ("movie", "tv"):
+        raise HTTPException(status_code=400, detail="Invalid media_type.")
+    tmdb_id = _require_tmdb_id(tmdb_id)
+    if not await mark_review_ok(db, media_type, tmdb_id, db_index):
+        raise HTTPException(status_code=404, detail="Media not found.")
+    #----- Catalog tags were held back while flagged: add them now
+    start_single_media_catalog_sync(db, tmdb_id=tmdb_id, media_type=media_type)
+    return {"status": "success", "message": "Marked as a correct match."}
+
+
+#----- Tools: wrong-match scan / language data fix (background jobs)
+async def start_wrong_match_scan_api() -> dict:
+    result = await wrong_match_scan.start(db)
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("message"))
+    return {"status": "success", **result}
+
+
+async def cancel_wrong_match_scan_api() -> dict:
+    return {"status": "success", **(await wrong_match_scan.cancel())}
+
+
+async def wrong_match_scan_status_api() -> dict:
+    return {"status": "success", "data": wrong_match_scan.get_status()}
+
+
+async def start_language_fix_api() -> dict:
+    result = await language_fix_job.start(db)
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("message"))
+    return {"status": "success", **result}
+
+
+async def cancel_language_fix_api() -> dict:
+    return {"status": "success", **(await language_fix_job.cancel())}
+
+
+async def language_fix_status_api() -> dict:
+    return {"status": "success", "data": language_fix_job.get_status()}
 
 
 #----- Manual add: fetch full metadata for a selected TMDB/IMDB title to autofill the form
@@ -1390,6 +1452,8 @@ async def manual_add_media_api(payload: dict) -> dict:
     result_tmdb_id = base["tmdb_id"]
     location = await db.find_media_doc(media_type, result_tmdb_id)
     result_db_index = location[1] if location else db.current_db_index
+    if location:
+        await mark_manual(db, media_type, result_tmdb_id, result_db_index, field="manual_add_at")
 
     #----- Assign to selected custom catalogs before triggering auto sync, so any
     #----- exclusivity is stamped on the doc first and auto sync correctly skips it.

@@ -279,6 +279,9 @@ def build_movie_payload(imdb: dict, imdb_id: str, title: str, quality, encoded_s
         "runtime": str(imdb.get("runtime") or ""),
         "media_type": "movie",
         "genres": imdb.get("genre", []),
+        #----- Cinemeta knows no language: leave it unknown (resolvers fill it from TMDB /find)
+        "original_language": None,
+        "origin_country": [],
         "quality": quality,
         "encoded_string": encoded_string,
     }
@@ -303,6 +306,8 @@ def build_tv_payload(imdb, ep, imdb_id, title, season, episode, quality, encoded
         "runtime": str(imdb.get("runtime") or ""),
         "genres": imdb.get("genre", []),
         "media_type": "tv",
+        "original_language": None,
+        "origin_country": [],
         "season_number": season,
         "episode_number": episode,
         "episode_title": (ep or {}).get("title", f"S{season:02d}E{episode:02d}"),

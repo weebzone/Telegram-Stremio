@@ -24,7 +24,10 @@ from Backend.helper.metadata.common import (
     parse_year_range,
     score_candidate_aliases,
     year_from_str,
+    alias_similarity,
 )
+from Backend.helper.metadata.hints import is_indian
+from Backend.helper.metadata.matching import EPISODE_CHECKS, episode_status, is_exact, order_candidates
 from Backend.helper.settings_manager import SettingsManager
 from Backend.logger import LOGGER
 
@@ -147,112 +150,125 @@ def _pick_artwork(artworks: list, type_ids: set, prefer_lang: str = "eng") -> st
     return _art_url(pool[0]["image"])
 
 
-async def search(title: str, year: Optional[int] = None, entity: str = "series") -> Optional[dict]:
-    """Search TVDB and return best series/movie record or None."""
+def _row_aliases(r: dict) -> list:
+    aliases = []
+    for key in ("aliases", "alias", "primary_translated", "translations"):
+        val = r.get(key)
+        if not val:
+            continue
+        if isinstance(val, dict):
+            aliases.extend(val.values())
+        elif isinstance(val, list):
+            aliases.extend(val)
+        else:
+            aliases.append(val)
+    #----- Some TVDB search rows put extra names under slug-like fields
+    if r.get("slug"):
+        aliases.append(str(r["slug"]).replace("-", " "))
+    return aliases
+
+
+def _row_year(r: dict) -> int:
+    return year_from_str(r.get("year") or r.get("first_air_time") or r.get("release_date"))
+
+
+def _candidate(r: dict, score: float, name_score: float) -> dict:
+    imdb_id, tmdb_id = _remote_ids({"remoteIds": r.get("remote_ids") or []})
+    lang = r.get("primary_language") or ""
+    country = r.get("country") or ""
+    translations = r.get("translations") if isinstance(r.get("translations"), dict) else {}
+    return {
+        "source": "tvdb",
+        "id": r.get("tvdb_id") or r.get("id"),
+        "title": translations.get("eng") or r.get("name") or "",
+        "year": _row_year(r) or None,
+        "lang": lang,
+        "countries": [country] if country else [],
+        "indian": is_indian(lang, [country] if country else []),
+        "score": score,
+        "name_score": name_score,
+        "poster": r.get("image_url") or r.get("thumbnail") or "",
+        "tmdb_id": tmdb_id,
+        "imdb_id": imdb_id,
+        "row": r,
+    }
+
+
+async def search_candidates(title: str, year: Optional[int] = None, entity: str = "series") -> list:
+    """Every TVDB search result scored against the title, best first (stable on ties)."""
     if not tvdb_api_key():
-        return None
-    cache_key = f"tvdb_search::{entity}::{title}::{year}"
+        return []
+    cache_key = f"tvdb_cands::{entity}::{title}::{year}"
+    year_kw = {"year_reliable": entity == "movie", "year_lower_bound": entity == "series"}
 
     async def _produce():
         q = title.strip()
         if not q:
-            return None
+            return []
         data = await _get("/search", {"query": q, "type": entity, "limit": 10})
         results = (data or {}).get("data") or []
         if not results:
-            return None
+            return []
 
-        best, best_score = None, 0.0
+        cands = []
         for r in results:
-            r_title = r.get("name") or r.get("translations", {}).get("eng") or ""
-            r_year = year_from_str(r.get("year") or r.get("first_air_time") or r.get("release_date"))
-            # Search hits may include aliases / overviews / translations
-            aliases = []
-            for key in ("aliases", "alias", "primary_translated", "translations"):
-                val = r.get(key)
-                if not val:
-                    continue
-                if isinstance(val, dict):
-                    aliases.extend(val.values())
-                elif isinstance(val, list):
-                    aliases.extend(val)
-                else:
-                    aliases.append(val)
-            # Some TVDB search rows put extra names under overviews or slug-like fields
-            if r.get("slug"):
-                aliases.append(str(r["slug"]).replace("-", " "))
-            score = score_candidate_aliases(
-                title, year, r_title, r_year,
-                aliases=aliases,
-                year_reliable=(entity == "movie"),
-                year_lower_bound=(entity == "series"),
-            )
-            if score > best_score:
-                best_score, best = score, r
+            r_title = r.get("name") or (r.get("translations") or {}).get("eng") or ""
+            aliases = _row_aliases(r)
+            score = score_candidate_aliases(title, year, r_title, _row_year(r), aliases=aliases, **year_kw)
+            cands.append(_candidate(r, score, alias_similarity(title, r_title, aliases)))
 
-        # If still borderline, pull extended aliases for top candidates
-        if best and best_score < STRONG_MATCH:
+        #----- If still borderline, pull extended aliases/translations for the top candidates
+        best_score = max(c["score"] for c in cands)
+        if best_score < STRONG_MATCH:
             ranked = []
-            for r in results[:5]:
-                r_title = r.get("name") or ""
-                r_year = year_from_str(r.get("year") or r.get("first_air_time") or r.get("release_date"))
-                aliases = r.get("aliases") or []
+            for c in cands[:5]:
+                r = c["row"]
                 sc = score_candidate_aliases(
-                    title, year, r_title, r_year, aliases=aliases,
-                    year_reliable=(entity == "movie"),
-                    year_lower_bound=(entity == "series"),
+                    title, year, r.get("name") or "", _row_year(r), aliases=r.get("aliases") or [], **year_kw
                 )
-                ranked.append((sc, r))
+                ranked.append((sc, c))
             ranked.sort(key=lambda x: x[0], reverse=True)
-            for sc, r in ranked[:3]:
-                tvdb_id = r.get("tvdb_id") or r.get("id")
+            for _, c in ranked[:3]:
+                r = c["row"]
                 try:
-                    tvdb_id = int(tvdb_id)
+                    tvdb_id = int(r.get("tvdb_id") or r.get("id"))
                 except (TypeError, ValueError):
                     continue
-                ext = None
                 try:
-                    if entity == "series":
-                        ext = await series_extended(tvdb_id)
-                    else:
-                        ext = await movie_extended(tvdb_id)
+                    ext = await (series_extended(tvdb_id) if entity == "series" else movie_extended(tvdb_id))
                 except Exception:
                     ext = None
                 if not ext:
                     continue
-                ext_aliases = ext.get("aliases") or []
-                ext_name = ext.get("name") or r.get("name") or ""
-                ext_year = year_from_str(
-                    ext.get("year") or ext.get("firstAired") or r.get("year")
-                )
-                # Also translations list if present
+                ext_aliases = list(ext.get("aliases") or [])
                 for tr in (ext.get("translations") or {}).get("nameTranslations") or []:
                     if isinstance(tr, dict) and tr.get("name"):
-                        ext_aliases = list(ext_aliases) + [tr["name"]]
+                        ext_aliases.append(tr["name"])
                     elif isinstance(tr, str):
-                        ext_aliases = list(ext_aliases) + [tr]
-                sc2 = score_candidate_aliases(
-                    title, year, ext_name, ext_year, aliases=ext_aliases,
-                    year_reliable=(entity == "movie"),
-                    year_lower_bound=(entity == "series"),
-                )
-                if sc2 > best_score:
-                    best_score, best = sc2, r
+                        ext_aliases.append(tr)
+                ext_name = ext.get("name") or r.get("name") or ""
+                ext_year = year_from_str(ext.get("year") or ext.get("firstAired") or r.get("year"))
+                sc2 = score_candidate_aliases(title, year, ext_name, ext_year, aliases=ext_aliases, **year_kw)
+                c["score"] = max(c["score"], sc2)
+                c["name_score"] = max(c["name_score"], alias_similarity(title, ext_name, ext_aliases))
 
-        if best and best_score >= TVDB_THRESHOLD:
-            LOGGER.info(
-                f"[TVDB] match '{title}' -> '{best.get('name')}' "
-                f"[{best.get('tvdb_id') or best.get('id')}] score={best_score:.2f}"
-            )
-            return best
-        if best:
-            LOGGER.info(
-                f"[TVDB] low-confidence for '{title}': '{best.get('name')}' "
-                f"score={best_score:.2f}"
-            )
-        return None
+        cands.sort(key=lambda c: c["score"], reverse=True)
+        return cands
 
     return await cached_call(TVDB_CACHE, cache_key, "tvdb_search", _produce)
+
+
+async def search(title: str, year: Optional[int] = None, entity: str = "series") -> Optional[dict]:
+    """Search TVDB and return best series/movie record or None."""
+    cands = await search_candidates(title, year, entity)
+    if not cands:
+        return None
+    best = cands[0]
+    if best["score"] >= TVDB_THRESHOLD:
+        LOGGER.info(f"[TVDB] match '{title}' -> '{best['row'].get('name')}' [{best['id']}] score={best['score']:.2f}")
+        return best["row"]
+    LOGGER.info(f"[TVDB] low-confidence for '{title}': '{best['row'].get('name')}' score={best['score']:.2f}")
+    return None
 
 
 async def series_extended(tvdb_id: int) -> Optional[dict]:
@@ -275,29 +291,42 @@ async def movie_extended(tvdb_id: int) -> Optional[dict]:
     return await cached_call(TVDB_CACHE, cache_key, "tvdb_movie", _produce)
 
 
-async def episode_by_number(tvdb_id: int, season: int, episode: int) -> Optional[dict]:
-    cache_key = f"tvdb_ep::{tvdb_id}::{season}::{episode}"
+async def _default_episodes(tvdb_id: int) -> list:
+    cache_key = f"tvdb_eps0::{tvdb_id}"
 
     async def _produce():
-        # Prefer seasons endpoint then filter
-        data = await _get(
-            f"/series/{tvdb_id}/episodes/default",
-            {"page": 0},
-        )
+        data = await _get(f"/series/{tvdb_id}/episodes/default", {"page": 0})
         episodes = (data or {}).get("data") or {}
         if isinstance(episodes, dict):
             episodes = episodes.get("episodes") or []
-        for ep in episodes or []:
-            try:
-                if int(ep.get("seasonNumber") or -1) == int(season) and int(ep.get("number") or -1) == int(episode):
-                    return ep
-            except (TypeError, ValueError):
-                continue
-        # Fallback: search endpoint
-        data = await _get(f"/series/{tvdb_id}/episodes/default", {"page": 0})
-        return None
+        return list(episodes or [])
 
-    return await cached_call(TVDB_CACHE, cache_key, "tvdb_ep", _produce)
+    return await cached_call(TVDB_CACHE, cache_key, "tvdb_eps0", _produce)
+
+
+async def episode_by_number(tvdb_id: int, season: int, episode: int) -> Optional[dict]:
+    for ep in await _default_episodes(tvdb_id):
+        try:
+            if int(ep.get("seasonNumber") or -1) == int(season) and int(ep.get("number") or -1) == int(episode):
+                return ep
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+#----- {season: highest episode number} from the first episode page; None when unknown or truncated
+async def season_counts(tvdb_id: int) -> Optional[dict]:
+    episodes = await _default_episodes(tvdb_id)
+    if not episodes or len(episodes) >= 500:
+        return None
+    counts: dict = {}
+    for ep in episodes:
+        try:
+            season, number = int(ep.get("seasonNumber")), int(ep.get("number"))
+        except (TypeError, ValueError):
+            continue
+        counts[season] = max(counts.get(season, 0), number)
+    return counts or None
 
 
 async def _iter_series_episodes(tvdb_id: int, order: str = "default") -> list:
@@ -568,10 +597,47 @@ async def build_movie_payload(movie: dict, quality, encoded_string) -> dict:
     return ensure_media_ids(payload, seed=f"tvdb:{movie.get('id')}")
 
 
-async def fetch_series_metadata(title, season, episode, encoded_string, year=None, quality=None) -> Optional[dict]:
-    hit = await search(title, year=year, entity="series")
-    if not hit:
+async def fetch_series_metadata(
+    title, season, episode, encoded_string, year=None, quality=None,
+    hints: dict | None = None, info: dict | None = None, check_episode: bool = False,
+) -> Optional[dict]:
+    """Best TVDB series for the title. ``info`` (optional dict) is filled with
+    the chosen candidate, tie/hint details and whether the episode is missing."""
+    info = info if info is not None else {}
+    cands = await search_candidates(title, year=year, entity="series")
+    ordered, order_info = order_candidates(cands, year=year, hints=hints, threshold=TVDB_THRESHOLD)
+    info.update(order_info)
+    info["candidates"] = cands[:6]
+    if not ordered:
+        if cands:
+            LOGGER.info(f"[TVDB] low-confidence for '{title}': '{cands[0]['title']}' score={cands[0]['score']:.2f}")
         return None
+
+    #----- Prefer the first same-name show that actually has the requested episode
+    chosen = ordered[0]
+    info["episode_missing"] = False
+    if check_episode:
+        checks = [c for c in ordered if is_exact(c)][:EPISODE_CHECKS] or ordered[:1]
+        statuses = []
+        for c in checks:
+            try:
+                status = episode_status(await season_counts(int(c["id"])), season, episode)
+            except (TypeError, ValueError):
+                status = "unknown"
+            statuses.append(status)
+            if status != "missing":
+                chosen = c
+                break
+        else:
+            chosen = checks[0]
+            info["episode_missing"] = True
+        #----- Skipping same-name shows that lack the episode settles the tie
+        if chosen is not checks[0]:
+            info["tie"] = []
+    info["chosen"] = chosen
+    hit = chosen["row"]
+    LOGGER.info(f"[TVDB] match '{title}' -> '{hit.get('name')}' [{chosen['id']}] score={chosen['score']:.2f}")
+
     tvdb_id = hit.get("tvdb_id") or hit.get("id")
     try:
         tvdb_id = int(tvdb_id)

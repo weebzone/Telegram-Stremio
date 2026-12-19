@@ -165,6 +165,7 @@
     box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary) 18%, transparent);
   }
 
+  .review-box { border: 1px solid color-mix(in srgb, #f59e0b 55%, var(--border)); background: color-mix(in srgb, #f59e0b 10%, var(--card)); color: var(--text); }
   .match-thumb { width: 4.5rem; height: 6.75rem; border-radius: 10px; object-fit: cover; background: var(--card-high); flex-shrink: 0; }
 
   @keyframes spin {
@@ -293,6 +294,51 @@
         <div class="border-t border-hairline p-5 sm:p-6 lg:p-8">
             <h3 class="section-title text-lg sm:text-xl mb-3">Overview</h3>
             <p class="muted leading-7 text-sm sm:text-base">{{ media_details.description }}</p>
+        </div>
+        {% endif %}
+    </div>
+    {% endif %}
+
+    {% if media_details and media_details.needs_review and not media_details.review_ok %}
+    {% set review = media_details.needs_review %}
+    <div class="review-box rounded-3xl p-5 sm:p-6 mb-6" id="review-box" role="alert">
+        <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+            <div class="min-w-0">
+                <h3 class="section-title text-lg sm:text-xl">⚠️ Needs review: this match may be wrong</h3>
+                <ul class="mt-2 space-y-1 text-sm">
+                    {% for r in review.reasons or [] %}<li>• {{ r.text }}</li>{% endfor %}
+                </ul>
+                <p class="muted text-xs mt-2">It stays visible in Stremio. Pick the right title below, search for another one, or confirm this match.</p>
+            </div>
+            <div class="flex flex-wrap gap-2 shrink-0">
+                <button type="button" class="btn-ui btn-success" onclick="markMatchCorrect()"><i class="fa-solid fa-check"></i> Match is correct</button>
+                <button type="button" class="btn-ui btn-ghost" onclick="switchEditTab('rescan')"><i class="fa-solid fa-magnifying-glass"></i> Search another</button>
+            </div>
+        </div>
+        {% if review.candidates %}
+        <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 mt-4">
+            {% for c in review.candidates %}
+            {% set cid = c.tmdb_id if c.tmdb_id else c.imdb_id %}
+            {% set is_current = (c.tmdb_id and c.tmdb_id == media_details.tmdb_id) or (c.imdb_id and c.imdb_id == media_details.imdb_id) %}
+            <div class="match-card flex gap-3 items-start">
+                <img src="{{ c.poster or '/static/placeholder.svg' }}" alt="" class="match-thumb" loading="lazy"
+                     onerror="this.onerror=null;this.src='/static/placeholder.svg'">
+                <div class="min-w-0 flex-1">
+                    <h4 class="text-text font-semibold text-sm sm:text-base break-words">{{ c.title or 'Unknown title' }}</h4>
+                    <div class="flex flex-wrap gap-1 mt-1">
+                        <span class="pill">{{ c.year or '—' }}</span>
+                        {% if c.lang %}<span class="pill">{{ c.lang | upper }}</span>{% endif %}
+                        {% if c.source %}<span class="pill">{{ c.source | upper }}</span>{% endif %}
+                    </div>
+                    {% if is_current %}
+                    <p class="muted text-xs mt-2">Current match</p>
+                    {% elif cid %}
+                    <button type="button" class="btn-ui btn-primary mt-3" data-selected-id="{{ cid }}" data-title="{{ c.title }}"
+                            onclick="useReviewCandidate(this)"><i class="fa-solid fa-wand-magic-sparkles"></i> Use this</button>
+                    {% endif %}
+                </div>
+            </div>
+            {% endfor %}
         </div>
         {% endif %}
     </div>
@@ -979,6 +1025,52 @@
         } catch (error) {
             console.error('Apply rescan failed:', error);
             showErrorMessage('Failed to apply selected metadata. Please try again.');
+        }
+    }
+
+    //----- Needs-review box: re-match every file of this title to the chosen candidate
+    async function useReviewCandidate(btn) {
+        const selectedId = btn.dataset.selectedId;
+        if (!selectedId) return;
+        if (!confirm(`Use "${btn.dataset.title || selectedId}" for this title?\n\nExisting Telegram files will stay safe.`)) return;
+        btn.disabled = true;
+        try {
+            const response = await fetch(`/api/media/rescan/apply?tmdb_id=${tmdbId}&db_index=${dbIndex}&media_type=${mediaType}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ selected_id: String(selectedId) })
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                showErrorMessage(data.detail || 'Failed to apply the selected title.');
+                btn.disabled = false;
+                return;
+            }
+            showSuccessMessage(data.message || 'Metadata rescanned successfully.');
+            const newTmdbId = data.redirect_tmdb_id || tmdbId;
+            const newDbIndex = data.db_index || dbIndex;
+            setTimeout(() => {
+                window.location.href = `/media/edit?tmdb_id=${encodeURIComponent(newTmdbId)}&db_index=${encodeURIComponent(newDbIndex)}&media_type=${mediaType}`;
+            }, 700);
+        } catch (error) {
+            console.error('Use candidate failed:', error);
+            showErrorMessage('Failed to apply the selected title. Please try again.');
+            btn.disabled = false;
+        }
+    }
+
+    async function markMatchCorrect() {
+        try {
+            const response = await fetch(`/api/media/review/clear?tmdb_id=${tmdbId}&db_index=${dbIndex}&media_type=${mediaType}`, { method: 'POST' });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                showErrorMessage(data.detail || 'Could not update the review flag.');
+                return;
+            }
+            showSuccessMessage(data.message || 'Marked as a correct match.');
+            document.getElementById('review-box')?.remove();
+        } catch (error) {
+            showErrorMessage('Could not update the review flag.');
         }
     }
 

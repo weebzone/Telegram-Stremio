@@ -1442,8 +1442,17 @@ class Database:
             LOGGER.exception(f"insert_media: invalid metadata for msg {msg_id} in {channel}: {e!r}")
             return None
         if isinstance(media, MovieSchema):
-            return await self.update_movie(media, status)
-        return await self.update_tv_show(media, status)
+            media_id = await self.update_movie(media, status)
+        else:
+            media_id = await self.update_tv_show(media, status)
+        #----- Uncertain automatic match: flag the doc for review (written before auto-catalog runs)
+        if media_id and metadata_info.get("match_review"):
+            try:
+                from Backend.helper.match_review import flag_after_insert
+                await flag_after_insert(self, metadata_info, media_id)
+            except Exception as e:
+                LOGGER.warning(f"insert_media: could not store review flag for msg {msg_id}: {e}")
+        return media_id
 
     async def _build_media_schema(self, metadata_info: dict, channel: int, msg_id: int, size: str, name: str, raw_size: int = 0):
         group_key = metadata_info.get("group_key")

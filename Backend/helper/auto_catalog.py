@@ -284,12 +284,24 @@ def _tmdb_json(resp) -> dict:
     raise _TMDBUnavailable(f"TMDB HTTP {resp.status_code}")
 
 
+#----- Cinemeta used to store the IMDb number as tmdb_id; such an id points at an unrelated TMDB title
+def _suspect_tmdb_id(doc: dict) -> bool:
+    imdb_id = str(doc.get("imdb_id") or "")
+    try:
+        tmdb_id = int(doc.get("tmdb_id"))
+    except (TypeError, ValueError):
+        return True
+    return tmdb_id <= 0 or (imdb_id.startswith("tt") and imdb_id[2:].isdigit() and int(imdb_id[2:]) == tmdb_id)
+
+
 def classify_media_from_tmdb(doc: dict, details: dict, watch_data: dict, enabled_names: Set[str]) -> dict:
     tags: Set[str] = set()
     providers: Set[str] = set()
 
     media_type = _media_type(doc)
     original_language = details.get("original_language") or doc.get("original_language") or ""
+    #----- A title flagged "Needs review" may be the wrong one: no language / OTT catalogs from its data
+    flagged = bool(doc.get("needs_review")) and not doc.get("review_ok")
 
     if doc.get("is_anime"):
         tags.add("Anime")
@@ -301,13 +313,14 @@ def classify_media_from_tmdb(doc: dict, details: dict, watch_data: dict, enabled
         if c.get("iso_3166_1")
     ] or (doc.get("production_countries") or [])
 
-    for tag in _LANGUAGE_CATALOGS.get(original_language, []):
+    tag_language = "" if flagged else original_language
+    for tag in _LANGUAGE_CATALOGS.get(tag_language, []):
         tags.add(tag)
 
-    if original_language == "hi" and ("IN" in origin_country or "IN" in production_countries or not origin_country):
+    if tag_language == "hi" and ("IN" in origin_country or "IN" in production_countries or not origin_country):
         tags.add("Bollywood")
 
-    if original_language == "ko" and media_type == "tv":
+    if tag_language == "ko" and media_type == "tv":
         tags.add("K-Drama")
 
     genre_names = [g.get("name", "") for g in details.get("genres", []) or []]
@@ -317,7 +330,7 @@ def classify_media_from_tmdb(doc: dict, details: dict, watch_data: dict, enabled
     keywords = keyword_payload.get("keywords") or keyword_payload.get("results") or []
     keyword_names = {k.get("name", "").lower() for k in keywords if isinstance(k, dict)}
 
-    if original_language == "ja" and ("animation" in genre_lower or "anime" in keyword_names):
+    if tag_language == "ja" and ("animation" in genre_lower or "anime" in keyword_names):
         tags.add("Anime")
 
     try:
@@ -340,8 +353,9 @@ def classify_media_from_tmdb(doc: dict, details: dict, watch_data: dict, enabled
             if stored:
                 providers.add(stored)
 
-    for bucket in providers:
-        tags.add(bucket)
+    if not flagged:
+        for bucket in providers:
+            tags.add(bucket)
 
     return {
         "original_language": original_language,
@@ -390,8 +404,10 @@ async def _fetch_tmdb_data(client: httpx.AsyncClient, doc: dict) -> tuple[dict, 
 
     media_type = _media_type(doc)
     tmdb_id = doc.get("tmdb_id")
+    if _suspect_tmdb_id(doc) and str(doc.get("imdb_id") or "").startswith("tt"):
+        tmdb_id = None
 
-    #----- Resolve tmdb_id from imdb_id when missing (cached by media_type + imdb_id)
+    #----- Resolve tmdb_id from imdb_id when missing or suspect (cached by media_type + imdb_id)
     if not tmdb_id and doc.get("imdb_id"):
         imdb_id = doc.get("imdb_id")
 

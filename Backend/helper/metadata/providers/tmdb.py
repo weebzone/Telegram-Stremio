@@ -1,8 +1,11 @@
 """TMDb metadata provider."""
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import Optional
 
+import aiohttp
 from themoviedb import aioTMDb
 
 from Backend.config import Telegram
@@ -22,9 +25,11 @@ from Backend.helper.metadata.common import (
     clear_tmdb_caches,
     format_runtime,
     format_tmdb_image,
-    score_candidate,
     score_candidate_aliases,
+    alias_similarity,
 )
+from Backend.helper.metadata.hints import is_indian
+from Backend.helper.metadata.matching import order_candidates
 from Backend.helper.settings_manager import SettingsManager
 from Backend.logger import LOGGER
 
@@ -95,9 +100,37 @@ def tmdb_title_year(item, media_type: str) -> tuple:
     return getattr(item, "name", "") or "", getattr(date, "year", 0) if date else 0
 
 
+#----- TMDB connections from this server get reset now and then; a failed call used to fall
+#----- through to Cinemeta (which knows no language) and the miss was cached for 10 minutes.
+#----- Retry connection-level failures twice before giving up. HTTP errors (404 etc.) are not retried.
+_RETRY_DELAYS = (0.7, 2.0)
+_FAILED_WINDOW = 120
+_last_failure_at = 0.0
+
+
+#----- True when TMDB could not be reached in the last couple of minutes (a fallback match may be wrong)
+def recently_failed() -> bool:
+    return bool(_last_failure_at) and time.monotonic() - _last_failure_at < _FAILED_WINDOW
+
+
+async def _tmdb_call(make_call):
+    global _last_failure_at
+    for attempt in range(len(_RETRY_DELAYS) + 1):
+        try:
+            async with API_SEMAPHORE:
+                return await make_call()
+        except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
+            if attempt == len(_RETRY_DELAYS):
+                _last_failure_at = time.monotonic()
+                raise
+            LOGGER.info(f"TMDb connection problem ({type(e).__name__}), retrying")
+            await asyncio.sleep(_RETRY_DELAYS[attempt])
+
+
 async def raw_search(title: str, media_type: str, year: Optional[int]):
     client = get_tmdb_client()
-    async with API_SEMAPHORE:
+
+    async def _call():
         if media_type == "movie":
             results = await (
                 client.search().movies(query=title, year=year)
@@ -109,6 +142,8 @@ async def raw_search(title: str, media_type: str, year: Optional[int]):
             return results
         return await client.search().tv(query=title)
 
+    return await _tmdb_call(_call)
+
 
 async def _tmdb_alternative_titles(media_type: str, tmdb_id) -> list:
     if not tmdb_id:
@@ -119,9 +154,8 @@ async def _tmdb_alternative_titles(media_type: str, tmdb_id) -> list:
         titles: list = []
         try:
             client = get_tmdb_client()
-            async with API_SEMAPHORE:
-                target = client.movie(tmdb_id) if media_type == "movie" else client.tv(tmdb_id)
-                alt = await target.alternative_titles()
+            target = client.movie(tmdb_id) if media_type == "movie" else client.tv(tmdb_id)
+            alt = await _tmdb_call(target.alternative_titles)
             entries = list(getattr(alt, "titles", None) or []) + list(getattr(alt, "results", None) or [])
             titles = [t for t in (getattr(e, "title", "") for e in entries) if t]
         except Exception as e:
@@ -131,70 +165,146 @@ async def _tmdb_alternative_titles(media_type: str, tmdb_id) -> list:
     return await cached_call(ALT_TITLES_CACHE, cache_key, "alt_titles", _produce)
 
 
-async def pick_best(results, query_title: str, query_year: Optional[int], media_type: str):
+def _candidate(item, media_type: str, score: float, name_score: float) -> dict:
+    r_title, r_year = tmdb_title_year(item, media_type)
+    lang = getattr(item, "original_language", None) or ""
+    countries = list(getattr(item, "origin_country", None) or [])
+    return {
+        "source": "tmdb",
+        "id": getattr(item, "id", None),
+        "title": r_title,
+        "year": r_year or None,
+        "lang": lang,
+        "countries": countries,
+        "indian": is_indian(lang, countries),
+        "score": score,
+        "name_score": name_score,
+        "votes": int(getattr(item, "vote_count", 0) or 0),
+        "poster": format_tmdb_image(getattr(item, "poster_path", None), "w185"),
+        "tmdb_id": getattr(item, "id", None),
+        "imdb_id": None,
+        "item": item,
+    }
+
+
+async def score_results(results, query_title: str, query_year: Optional[int], media_type: str) -> list:
+    """Every search result as a scored candidate, best first (stable on ties)."""
     if not results:
-        return None
-    year_reliable = media_type == "movie"
-    year_lower_bound = not year_reliable
-    scored = []
-    best_item, best_score = None, 0.0
+        return []
+    year_kw = {"year_reliable": media_type == "movie", "year_lower_bound": media_type != "movie"}
+    cands = []
     for item in results:
         r_title, r_year = tmdb_title_year(item, media_type)
         # original_title / original_name also counts as an alias
         orig = getattr(item, "original_title", None) or getattr(item, "original_name", None) or ""
-        score = score_candidate_aliases(
-            query_title, query_year, r_title, r_year,
-            aliases=[orig] if orig and orig != r_title else None,
-            year_reliable=year_reliable, year_lower_bound=year_lower_bound,
-        )
-        scored.append((score, item, r_year))
-        if score > best_score:
-            best_score, best_item = score, item
+        aliases = [orig] if orig and orig != r_title else None
+        score = score_candidate_aliases(query_title, query_year, r_title, r_year, aliases=aliases, **year_kw)
+        cands.append(_candidate(item, media_type, score, alias_similarity(query_title, r_title, aliases)))
 
-    if best_score >= STRONG_MATCH:
-        return best_item
-
-    # Fetch official alternative titles for top candidates
-    scored.sort(key=lambda x: x[0], reverse=True)
-    for _, item, r_year in scored[:ALT_TITLE_LOOKUPS]:
-        r_title, _ = tmdb_title_year(item, media_type)
-        orig = getattr(item, "original_title", None) or getattr(item, "original_name", None) or ""
-        alt_titles = await _tmdb_alternative_titles(media_type, getattr(item, "id", None))
-        aliases = list(alt_titles or [])
-        if orig:
-            aliases.append(orig)
-        alt_score = score_candidate_aliases(
-            query_title, query_year, r_title, r_year,
-            aliases=aliases,
-            year_reliable=year_reliable, year_lower_bound=year_lower_bound,
-        )
-        if alt_score > best_score:
-            best_score, best_item = alt_score, item
-            if best_score >= STRONG_MATCH:
+    if max(c["score"] for c in cands) < STRONG_MATCH:
+        #----- Fetch official alternative titles for top candidates
+        for c in sorted(cands, key=lambda x: x["score"], reverse=True)[:ALT_TITLE_LOOKUPS]:
+            item = c["item"]
+            r_title, r_year = tmdb_title_year(item, media_type)
+            orig = getattr(item, "original_title", None) or getattr(item, "original_name", None) or ""
+            aliases = list(await _tmdb_alternative_titles(media_type, getattr(item, "id", None)) or [])
+            if orig:
+                aliases.append(orig)
+            c["score"] = max(c["score"], score_candidate_aliases(query_title, query_year, r_title, r_year, aliases=aliases, **year_kw))
+            c["name_score"] = max(c["name_score"], alias_similarity(query_title, r_title, aliases))
+            if c["score"] >= STRONG_MATCH:
                 break
+    cands.sort(key=lambda c: c["score"], reverse=True)
+    return cands
 
-    return best_item if best_score >= TMDB_THRESHOLD and best_item is not None else None
+
+async def pick_best(results, query_title: str, query_year: Optional[int], media_type: str, hints: dict | None = None):
+    cands = await score_results(results, query_title, query_year, media_type)
+    ordered, _ = order_candidates(cands, year=query_year, hints=hints, threshold=TMDB_THRESHOLD)
+    return ordered[0]["item"] if ordered else None
 
 
-async def safe_search(title: str, type_: str, year: Optional[int] = None):
+async def search_candidates(title: str, type_: str, year: Optional[int] = None) -> list:
     is_tv = type_ != "movie"
-    search_year = None if is_tv else year
-    cache_key = f"tmdb_search::{type_}::{title}::{year}"
+    cache_key = f"tmdb_cands::{type_}::{title}::{year}"
 
     async def _produce():
         try:
-            results = await raw_search(title, type_, search_year)
-            best = await pick_best(results, title, year, type_)
-            if best is None and results:
-                top = results[0]
-                top_title = getattr(top, "title" if type_ == "movie" else "name", "?")
-                LOGGER.info(f"TMDb '{title}' (year={year}) top result '{top_title}' did not meet threshold")
-            return best
+            results = await raw_search(title, type_, None if is_tv else year)
+            return await score_results(results, title, year, type_)
         except Exception as e:
             LOGGER.error(f"TMDb search failed for '{title}' [{type_}]: {e}")
-            return None
+            return []
 
     return await cached_call(TMDB_SEARCH_CACHE, cache_key, "tmdb_search", _produce)
+
+
+async def safe_search(title: str, type_: str, year: Optional[int] = None, hints: dict | None = None,
+                      info: dict | None = None):
+    """Best TMDB search hit or None. ``info`` (optional dict) gets the chosen candidate and tie details."""
+    info = info if info is not None else {}
+    cands = await search_candidates(title, type_, year)
+    ordered, order_info = order_candidates(cands, year=year, hints=hints, threshold=TMDB_THRESHOLD)
+    info.update(order_info)
+    info["candidates"] = cands[:6]
+    if not ordered:
+        if cands:
+            LOGGER.info(f"TMDb '{title}' (year={year}) top result '{cands[0]['title']}' did not meet threshold")
+        info["chosen"] = None
+        return None
+    info["chosen"] = ordered[0]
+    return ordered[0]["item"]
+
+
+#----- TMDB entry for an IMDb id: (media_type, PartialMovie/PartialTV) or None
+async def find_by_imdb(imdb_id: str, media_type: str):
+    imdb_id = str(imdb_id or "").strip()
+    if not imdb_id.startswith("tt"):
+        return None
+
+    async def _produce():
+        try:
+            found = await _tmdb_call(lambda: get_tmdb_client().find().by_imdb(imdb_id))
+        except Exception as e:
+            LOGGER.warning(f"TMDb find failed for {imdb_id}: {e}")
+            return None
+        movies = list(getattr(found, "movie_results", None) or [])
+        shows = list(getattr(found, "tv_results", None) or [])
+        primary, other = (movies, shows) if media_type == "movie" else (shows, movies)
+        return (primary or [None])[0]
+
+    return await cached_call(TMDB_DETAILS_CACHE, ("find", media_type, imdb_id), "tmdb_find", _produce)
+
+
+#----- Fill language / country / year of an IMDb-only (Cinemeta) payload from TMDB; never touches other fields
+async def enrich_from_imdb(payload: dict, media_type: str) -> dict:
+    if not payload or payload.get("original_language"):
+        return payload
+    item = await find_by_imdb(payload.get("imdb_id"), media_type)
+    if item is None:
+        return payload
+    payload["original_language"] = getattr(item, "original_language", None) or None
+    countries = list(getattr(item, "origin_country", None) or [])
+    if countries and not payload.get("origin_country"):
+        payload["origin_country"] = countries
+    if not payload.get("year"):
+        _, r_year = tmdb_title_year(item, media_type)
+        payload["year"] = r_year or payload.get("year") or 0
+    #----- Cinemeta falls back to the IMDb number as tmdb_id; swap in the real one
+    imdb_digits = str(payload.get("imdb_id") or "").replace("tt", "")
+    if getattr(item, "id", None) and str(payload.get("tmdb_id")) in (imdb_digits, imdb_digits.lstrip("0")):
+        payload["tmdb_id"] = int(item.id)
+    return payload
+
+
+#----- {season_number: episode_count} from TMDB TV details
+def tv_season_counts(tv) -> Optional[dict]:
+    counts = {}
+    for season in (getattr(tv, "seasons", None) or []):
+        number, count = getattr(season, "season_number", None), getattr(season, "episode_count", None)
+        if number is not None and count:
+            counts[int(number)] = int(count)
+    return counts or None
 
 
 async def details(media_type: str, item_id):
@@ -203,11 +313,14 @@ async def details(media_type: str, item_id):
     async def _produce():
         try:
             client = get_tmdb_client()
-            async with API_SEMAPHORE:
-                target = client.movie(item_id) if media_type == "movie" else client.tv(item_id)
+            target = client.movie(item_id) if media_type == "movie" else client.tv(item_id)
+
+            async def _call():
                 det = await target.details(append_to_response="external_ids,credits")
                 det.images = await target.images()
-            return det
+                return det
+
+            return await _tmdb_call(_call)
         except Exception as e:
             LOGGER.warning(f"TMDb {media_type} details fetch failed for id={item_id}: {e}")
             return None
@@ -220,8 +333,7 @@ async def episode_details(tv_id, season, episode):
 
     async def _produce():
         try:
-            async with API_SEMAPHORE:
-                return await get_tmdb_client().episode(tv_id, season, episode).details()
+            return await _tmdb_call(lambda: get_tmdb_client().episode(tv_id, season, episode).details())
         except Exception:
             return None
 
@@ -237,8 +349,7 @@ def _air_date_str(air_date) -> str:
 
 
 async def season_episode_map(tv_id, season) -> dict:
-    async with API_SEMAPHORE:
-        det = await get_tmdb_client().season(tv_id, season).details()
+    det = await _tmdb_call(lambda: get_tmdb_client().season(tv_id, season).details())
     episodes = {}
     for ep in (getattr(det, "episodes", None) or []):
         number = getattr(ep, "episode_number", None)
