@@ -112,7 +112,7 @@ def test_episode_map_order_prefers_cinemeta_and_guards_split_cour(monkeypatch):
             1, anidb_id=9999, imdb_id="tt1111111", order=["cinemeta", "anime_lists"]
         )
     )
-    assert hit_split["source"] == "anime_lists"
+    assert hit_split["source"] == "anime-lists"
     assert hit_split["season_number"] == 2 and hit_split["episode_number"] == 1
 
 
