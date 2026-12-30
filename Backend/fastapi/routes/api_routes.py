@@ -2076,13 +2076,35 @@ async def update_settings_api(payload: dict) -> dict:
                     )
 
     #----- Strip whitespace from string fields
-    for key in ("tmdb_api", "base_url", "upstream_repo", "upstream_branch",
+    for key in ("tmdb_api", "tvdb_api", "base_url", "upstream_repo", "upstream_branch",
                 "admin_username", "admin_password", "session_secret", "http_proxy_url",
                 "cf_stream_url", "cf_stream_secret", "cf_stream_mode",
                 "mediaflow_password", "payment_instructions", "payment_qr_url",
                 "announcement_channel", "skip_channel"):
         if key in payload and isinstance(payload[key], str):
             payload[key] = payload[key].strip()
+
+    #----- Normalize configurable metadata provider priority chains
+    from Backend.helper.settings_manager import (
+        ANIME_EPISODE_MAP_SOURCES,
+        ANIME_META_PROVIDERS,
+        DEFAULT_ANIME_EPISODE_MAP_ORDER,
+        DEFAULT_ANIME_META_PROVIDERS,
+        DEFAULT_MOVIE_META_PROVIDERS,
+        DEFAULT_SERIES_META_PROVIDERS,
+        MOVIE_META_PROVIDERS,
+        SERIES_META_PROVIDERS,
+        normalize_provider_chain,
+    )
+    _chain_specs = {
+        "movie_meta_providers":    (MOVIE_META_PROVIDERS, DEFAULT_MOVIE_META_PROVIDERS),
+        "series_meta_providers":   (SERIES_META_PROVIDERS, DEFAULT_SERIES_META_PROVIDERS),
+        "anime_meta_providers":    (ANIME_META_PROVIDERS, DEFAULT_ANIME_META_PROVIDERS),
+        "anime_episode_map_order": (ANIME_EPISODE_MAP_SOURCES, DEFAULT_ANIME_EPISODE_MAP_ORDER),
+    }
+    for key, (allowed, default) in _chain_specs.items():
+        if key in payload:
+            payload[key] = normalize_provider_chain(payload[key], allowed, default)
 
     if payload.get("admin_password"):
         payload["admin_password"] = hash_password(payload["admin_password"])
