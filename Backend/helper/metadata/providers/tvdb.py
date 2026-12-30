@@ -386,78 +386,7 @@ async def episode_translation(
     )
 
 async def episode_by_absolute(tvdb_id: int, absolute: int) -> Optional[dict]:
-    """Resolve an absolute episode number to its TVDB aired-order episode record."""
     cache_key = f"tvdb_abs::{tvdb_id}::{absolute}"
-
-    async def _produce():
-        abs_n = int(absolute)
-        if abs_n < 1:
-            return None
-
-        # 1) Aired/default order preserves multi-season numbering (S/E)
-        try:
-            eps = await _iter_series_episodes(tvdb_id, order="default")
-            for ep in eps:
-                for key in ("absoluteNumber", "absoluteIndex", "absNumber"):
-                    try:
-                        if int(ep.get(key) or -1) == abs_n:
-                            return ep
-                    except (TypeError, ValueError):
-                        continue
-
-            # Fallback to 1-based positional index across regular aired seasons
-            regular = []
-            for ep in eps:
-                try:
-                    s_num = int(ep.get("seasonNumber") or 0)
-                    e_num = int(ep.get("number") or 0)
-                except (TypeError, ValueError):
-                    continue
-                if s_num > 0 and e_num > 0:
-                    regular.append((s_num, e_num, ep))
-            regular.sort(key=lambda item: (item[0], item[1]))
-            if abs_n <= len(regular):
-                return regular[abs_n - 1][2]
-        except Exception as e:
-            LOGGER.debug(f"[TVDB] default order abs scan failed for {tvdb_id}: {e}")
-
-        # 2) Fallback to TVDB absolute order endpoint (single-season layout)
-        try:
-            eps = await _iter_series_episodes(tvdb_id, order="absolute")
-            for ep in eps:
-                try:
-                    if int(ep.get("number") or -1) == abs_n:
-                        return ep
-                except (TypeError, ValueError):
-                    continue
-        except Exception as e:
-            LOGGER.debug(f"[TVDB] absolute order fetch failed for {tvdb_id}: {e}")
-        return None
-
-    return await cached_call(TVDB_CACHE, cache_key, "tvdb_abs", _produce)
-
-
-async def resolve_absolute_aired(tvdb_id: int, absolute: int) -> Optional[dict]:
-    """Return aired (season_number, episode_number) for an absolute episode via TVDB."""
-    if not tvdb_api_key() or not tvdb_id or int(absolute) < 1:
-        return None
-    ep = await episode_by_absolute(int(tvdb_id), int(absolute))
-    if not ep:
-        return None
-    try:
-        s_num = int(ep.get("seasonNumber") or 0)
-        e_num = int(ep.get("number") or 0)
-    except (TypeError, ValueError):
-        return None
-    if s_num < 1 or e_num < 1:
-        return None
-    return {
-        "season_number": s_num,
-        "episode_number": e_num,
-        "tvdb_id": int(tvdb_id),
-        "source": "tvdb",
-    }
-
 
     async def _produce():
         abs_n = int(absolute)
@@ -669,17 +598,46 @@ async def build_movie_payload(movie: dict, quality, encoded_string) -> dict:
 
 
 async def fetch_series_metadata(
-    title,
-    season,
-    episode,
-    encoded_string,
-    year=None,
-    quality=None,
-    absolute: bool = False,
+    title, season, episode, encoded_string, year=None, quality=None,
+    hints: dict | None = None, info: dict | None = None, check_episode: bool = False,
 ) -> Optional[dict]:
-    hit = await search(title, year=year, entity="series")
-    if not hit:
+    """Best TVDB series for the title. ``info`` (optional dict) is filled with
+    the chosen candidate, tie/hint details and whether the episode is missing."""
+    info = info if info is not None else {}
+    cands = await search_candidates(title, year=year, entity="series")
+    ordered, order_info = order_candidates(cands, year=year, hints=hints, threshold=TVDB_THRESHOLD)
+    info.update(order_info)
+    info["candidates"] = cands[:6]
+    if not ordered:
+        if cands:
+            LOGGER.info(f"[TVDB] low-confidence for '{title}': '{cands[0]['title']}' score={cands[0]['score']:.2f}")
         return None
+
+    #----- Prefer the first same-name show that actually has the requested episode
+    chosen = ordered[0]
+    info["episode_missing"] = False
+    if check_episode:
+        checks = [c for c in ordered if is_exact(c)][:EPISODE_CHECKS] or ordered[:1]
+        statuses = []
+        for c in checks:
+            try:
+                status = episode_status(await season_counts(int(c["id"])), season, episode)
+            except (TypeError, ValueError):
+                status = "unknown"
+            statuses.append(status)
+            if status != "missing":
+                chosen = c
+                break
+        else:
+            chosen = checks[0]
+            info["episode_missing"] = True
+        #----- Skipping same-name shows that lack the episode settles the tie
+        if chosen is not checks[0]:
+            info["tie"] = []
+    info["chosen"] = chosen
+    hit = chosen["row"]
+    LOGGER.info(f"[TVDB] match '{title}' -> '{hit.get('name')}' [{chosen['id']}] score={chosen['score']:.2f}")
+
     tvdb_id = hit.get("tvdb_id") or hit.get("id")
     try:
         tvdb_id = int(tvdb_id)
@@ -687,6 +645,7 @@ async def fetch_series_metadata(
         return None
     series = await series_extended(tvdb_id)
     if not series:
+        # fall back to search hit fields
         series = {
             "id": tvdb_id,
             "name": hit.get("name"),
@@ -695,22 +654,7 @@ async def fetch_series_metadata(
             "image": hit.get("image_url") or hit.get("image"),
             "remoteIds": hit.get("remote_ids") or [],
         }
-
-    use_season = int(season) if season is not None else 1
-    use_episode = int(episode)
-    if absolute:
-        ep = await episode_by_absolute(tvdb_id, use_episode)
-        if ep:
-            try:
-                ep_s = int(ep.get("seasonNumber") or 0)
-                ep_e = int(ep.get("number") or 0)
-                if ep_s > 0 and ep_e > 0:
-                    use_season, use_episode = ep_s, ep_e
-            except (TypeError, ValueError):
-                pass
-    else:
-        ep = await episode_by_number(tvdb_id, use_season, use_episode)
-
+    ep = await episode_by_number(tvdb_id, season, episode)
     if ep and ep.get("id"):
         try:
             ep_tr = await episode_translation(ep["id"])
@@ -720,11 +664,8 @@ async def fetch_series_metadata(
                 ep["overview"] = ep_tr.get("overview") or ep.get("overview")
         except Exception as e:
             LOGGER.debug(f"[TVDB] episode translation fetch failed for {ep.get('id')}: {e}")
+    return await build_series_payload(series, ep, season, episode, quality, encoded_string)
 
-    payload = await build_series_payload(series, ep, use_season, use_episode, quality, encoded_string)
-    if absolute:
-        payload["absolute_episode"] = int(episode)
-    return payload
 
 async def fetch_movie_metadata(title, encoded_string, year=None, quality=None) -> Optional[dict]:
     hit = await search(title, year=year, entity="movie")
