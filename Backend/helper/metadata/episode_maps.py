@@ -1,12 +1,14 @@
 """Anime episode number mapping fallbacks.
 
-Resolution order used by Kitsu absolute-episode path when ani.zip lacks
-seasonNumber/episodeNumber:
+Supports configurable resolution order for Kitsu absolute-episode paths via
+SettingsManager.anime_episode_map_order:
 
-  1. Anime-Lists XML  (AniDB → TVDB/TMDB S/E + offsets)
-  2. anibridge-mappings (daily JSON range maps)
+  - anime_lists : Anime-Lists XML (AniDB → TVDB/TMDB S/E + offsets)
+  - anibridge   : anibridge-mappings (daily JSON range maps)
+  - tvdb        : live TVDB v4 aired-order mapping
+  - cinemeta    : live Cinemeta episode ordering
 
-Both datasets are downloaded once and cached in-process (and optionally on
+Local datasets are downloaded once and cached in-process (and optionally on
 disk under the working directory). Refresh is lazy + TTL-based.
 """
 from __future__ import annotations
@@ -231,6 +233,16 @@ def _normalize_imdb(imdb_id: Optional[str]) -> Optional[str]:
     if s.isdigit():
         return f"tt{s}"
     return s
+
+
+def _first_imdb(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    for part in re.split(r"[,;\s]+", str(raw)):
+        key = _normalize_imdb(part)
+        if key:
+            return key
+    return None
 
 
 def _rebuild_imdb_index(parsed: Dict[int, AnimeListEntry]) -> Dict[str, List[AnimeListEntry]]:
@@ -565,45 +577,174 @@ def resolve_via_anibridge(
     return None
 
 
+def _is_continuous_series(anidb_id: Optional[int]) -> bool:
+    """Return False when AniDB models this entry as a standalone non-S01 season (split-cour)."""
+    if not anidb_id:
+        return True
+    entry = _anime_lists.get(int(anidb_id))
+    if not entry:
+        return True
+    default = (entry.default_tvdb_season or "").strip().lower()
+    if default in ("", "1", "a"):
+        return True
+    for _, tvdb_season, _, _, _ in entry.mappings:
+        try:
+            if int(tvdb_season) == 1:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+async def _collect_cross_ids(
+    *,
+    anidb_id: Optional[int],
+    anilist_id: Optional[int],
+    mal_id: Optional[int],
+    tvdb_id: Optional[int],
+    imdb_id: Optional[str],
+) -> Tuple[Optional[int], Optional[str]]:
+    """Backfill missing TVDB/IMDb IDs from local mapping tables without overriding episode slots."""
+    resolved_tvdb = tvdb_id
+    resolved_imdb = _first_imdb(imdb_id)
+
+    if (not resolved_tvdb or not resolved_imdb) and anidb_id:
+        await ensure_anime_lists()
+        entry = _anime_lists.get(int(anidb_id))
+        if entry:
+            if not resolved_tvdb and entry.tvdb_id:
+                resolved_tvdb = entry.tvdb_id
+            if not resolved_imdb and entry.imdb_id:
+                resolved_imdb = _first_imdb(entry.imdb_id)
+
+    if (not resolved_tvdb or not resolved_imdb) and (anidb_id or anilist_id or mal_id):
+        await ensure_anibridge()
+        bridge_hit = resolve_via_anibridge(
+            anidb_id=anidb_id,
+            anilist_id=anilist_id,
+            mal_id=mal_id,
+            absolute=1,
+        )
+        if bridge_hit:
+            if not resolved_tvdb and bridge_hit.get("tvdb_id"):
+                resolved_tvdb = bridge_hit.get("tvdb_id")
+            if not resolved_imdb and bridge_hit.get("imdb_id"):
+                resolved_imdb = _first_imdb(bridge_hit.get("imdb_id"))
+
+    return resolved_tvdb, resolved_imdb
+
+
 async def resolve_absolute_episode(
     absolute: int,
     *,
     anidb_id: Optional[int] = None,
     anilist_id: Optional[int] = None,
     mal_id: Optional[int] = None,
+    tvdb_id: Optional[int] = None,
+    imdb_id: Optional[str] = None,
+    order: Optional[List[str]] = None,
 ) -> Optional[dict]:
     if absolute < 1:
         return None
 
-    await ensure_anime_lists()
-    hit = resolve_via_anime_lists(anidb_id, absolute)
-    if hit:
-        if hit.get("tvdb_absolute") and hit.get("tvdb_id"):
-            return hit
-        if hit.get("season_number") is not None and hit.get("episode_number") is not None:
-            LOGGER.info(
-                f"[EP_MAPS] Anime-Lists: abs={absolute} anidb={anidb_id} "
-                f"→ S{hit['season_number']}E{hit['episode_number']} "
-                f"(tvdb={hit.get('tvdb_id')})"
-            )
-            return hit
-        if hit.get("tvdb_absolute"):
-            return hit
+    if order is None:
+        from Backend.helper.settings_manager import SettingsManager
+        sources = SettingsManager.current().anime_episode_map_order
+    else:
+        sources = list(order)
 
-    await ensure_anibridge()
-    hit = resolve_via_anibridge(
-        anidb_id=anidb_id,
-        anilist_id=anilist_id,
-        mal_id=mal_id,
-        absolute=absolute,
-    )
-    if hit:
-        LOGGER.info(
-            f"[EP_MAPS] anibridge: abs={absolute} "
-            f"→ S{hit.get('season_number')}E{hit.get('episode_number')} "
-            f"(tvdb={hit.get('tvdb_id')} tmdb={hit.get('tmdb_id')})"
-        )
-        return hit
+    resolved_tvdb = tvdb_id
+    resolved_imdb = _first_imdb(imdb_id)
+
+    for source in sources:
+        if source == "anime_lists":
+            await ensure_anime_lists()
+            hit = resolve_via_anime_lists(anidb_id, absolute)
+            if hit:
+                if hit.get("tvdb_absolute") and hit.get("tvdb_id"):
+                    return hit
+                if hit.get("season_number") is not None and hit.get("episode_number") is not None:
+                    LOGGER.info(
+                        f"[EP_MAPS] Anime-Lists: abs={absolute} anidb={anidb_id} "
+                        f"→ S{hit['season_number']}E{hit['episode_number']} "
+                        f"(tvdb={hit.get('tvdb_id')})"
+                    )
+                    return hit
+                if hit.get("tvdb_absolute"):
+                    return hit
+
+        elif source == "anibridge":
+            await ensure_anibridge()
+            hit = resolve_via_anibridge(
+                anidb_id=anidb_id,
+                anilist_id=anilist_id,
+                mal_id=mal_id,
+                absolute=absolute,
+            )
+            if hit:
+                LOGGER.info(
+                    f"[EP_MAPS] anibridge: abs={absolute} "
+                    f"→ S{hit.get('season_number')}E{hit.get('episode_number')} "
+                    f"(tvdb={hit.get('tvdb_id')} tmdb={hit.get('tmdb_id')})"
+                )
+                return hit
+
+        elif source == "tvdb":
+            if anidb_id:
+                await ensure_anime_lists()
+                if not _is_continuous_series(anidb_id):
+                    continue
+            resolved_tvdb, resolved_imdb = await _collect_cross_ids(
+                anidb_id=anidb_id,
+                anilist_id=anilist_id,
+                mal_id=mal_id,
+                tvdb_id=resolved_tvdb,
+                imdb_id=resolved_imdb,
+            )
+            if not resolved_tvdb:
+                continue
+            from Backend.helper.metadata.providers import tvdb as tvdb_mod
+            hit = await tvdb_mod.resolve_absolute_aired(int(resolved_tvdb), int(absolute))
+            if hit:
+                if resolved_imdb:
+                    hit["imdb_id"] = resolved_imdb
+                LOGGER.info(
+                    f"[EP_MAPS] TVDB: abs={absolute} tvdb={resolved_tvdb} "
+                    f"→ S{hit['season_number']}E{hit['episode_number']}"
+                )
+                return hit
+
+        elif source == "cinemeta":
+            if anidb_id:
+                await ensure_anime_lists()
+                if not _is_continuous_series(anidb_id):
+                    continue
+            resolved_tvdb, resolved_imdb = await _collect_cross_ids(
+                anidb_id=anidb_id,
+                anilist_id=anilist_id,
+                mal_id=mal_id,
+                tvdb_id=resolved_tvdb,
+                imdb_id=resolved_imdb,
+            )
+            if not resolved_imdb:
+                continue
+            from Backend.helper.metadata.providers import cinemeta as cinemeta_mod
+            res = await cinemeta_mod.resolve_absolute_episode(resolved_imdb, int(absolute))
+            if res:
+                s_num, e_num, _ = res
+                hit = {
+                    "season_number": s_num,
+                    "episode_number": e_num,
+                    "imdb_id": resolved_imdb,
+                    "source": "cinemeta",
+                }
+                if resolved_tvdb:
+                    hit["tvdb_id"] = int(resolved_tvdb)
+                LOGGER.info(
+                    f"[EP_MAPS] Cinemeta: abs={absolute} imdb={resolved_imdb} "
+                    f"→ S{s_num}E{e_num}"
+                )
+                return hit
 
     return None
 
