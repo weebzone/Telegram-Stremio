@@ -1,8 +1,9 @@
-"""Priority chains for metadata resolution.
+"""Configurable priority chains for metadata resolution.
 
-Anime  : Kitsu > TVDB > TMDB > Cinemeta
-Movies : TMDB > Cinemeta
-Series : TVDB > Cinemeta > TMDB
+Default chains (overridable via SettingsManager):
+  Anime  : Kitsu > TVDB > TMDB > Cinemeta
+  Movies : TMDB > Cinemeta (optional: TVDB)
+  Series : TVDB > Cinemeta > TMDB
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from Backend.helper.metadata.matching import (
     review_reasons,
 )
 from Backend.helper.metadata.providers import cinemeta, kitsu, tmdb, tvdb
+from Backend.helper.settings_manager import SettingsManager
 from Backend.logger import LOGGER
 
 
@@ -82,7 +84,7 @@ def _attach_review(payload: dict, title: str, entry: dict, hints: dict, year, se
     return payload
 
 
-# ── Movies: TMDB > Cinemeta ──────────────────────────────────────────────────
+# ── Movies (default: TMDB > Cinemeta) ────────────────────────────────────────
 
 async def resolve_movie(
     title: str,
@@ -111,33 +113,61 @@ async def resolve_movie(
         except Exception as e:
             LOGGER.warning(f"Cinemeta explicit movie fetch failed [{imdb_id}]: {e}")
 
-    # 1) TMDB first
-    tinfo: dict = {}
-    if not tmdb_id:
-        hit = await tmdb.safe_search(title, "movie", year, hints=hints, info=tinfo)
-        if hit:
-            tmdb_id = hit.id
-    tmdb_entry = {**tinfo, "episode_missing": False} if tinfo.get("chosen") else None
+    chain = SettingsManager.current().movie_meta_providers
+    cinemeta_cache = None
+    cinemeta_checked = False
 
-    #----- A near-name TMDB hit only wins when Cinemeta has no exact-name title either
-    if tmdb_entry and not is_exact(tmdb_entry["chosen"]) and not imdb_id:
-        found = await _cinemeta_movie(title, year, quality, encoded_string)
-        if found and is_exact(found[1]["chosen"]):
-            LOGGER.info(f"[MOVIE] TMDB near-name for '{title}'; Cinemeta has the exact name")
-            return _attach_review(found[0], title, found[1], hints, year, others=(tmdb_entry.get("candidates"),))
+    for idx, provider in enumerate(chain):
+        if provider == "tmdb":
+            tinfo: dict = {}
+            found_tmdb_id = tmdb_id
+            if not found_tmdb_id:
+                hit = await tmdb.safe_search(title, "movie", year, hints=hints, info=tinfo)
+                if hit:
+                    found_tmdb_id = hit.id
+            tmdb_entry = {**tinfo, "episode_missing": False} if tinfo.get("chosen") else None
 
-    if tmdb_id:
-        movie = await tmdb.details("movie", tmdb_id)
-        if movie:
-            LOGGER.info(f"[MOVIE] TMDB hit for '{title}' (year={year})")
-            payload = tmdb.build_movie_payload(movie, quality, encoded_string)
-            return _attach_review(payload, title, tmdb_entry, hints, year) if tmdb_entry else payload
+            #----- A near-name TMDB hit only wins when Cinemeta has no exact-name title either
+            if (
+                tmdb_entry
+                and not is_exact(tmdb_entry["chosen"])
+                and not imdb_id
+                and "cinemeta" in chain[idx + 1:]
+            ):
+                cinemeta_checked = True
+                cinemeta_cache = await _cinemeta_movie(title, year, quality, encoded_string)
+                if cinemeta_cache and is_exact(cinemeta_cache[1]["chosen"]):
+                    LOGGER.info(f"[MOVIE] TMDB near-name for '{title}'; Cinemeta has the exact name")
+                    return _attach_review(
+                        cinemeta_cache[0], title, cinemeta_cache[1], hints, year,
+                        others=(tmdb_entry.get("candidates"),),
+                    )
 
-    # 2) Cinemeta fallback
-    LOGGER.info(f"[MOVIE] TMDB miss for '{title}' -> Cinemeta")
-    found = await _cinemeta_movie(title, year, quality, encoded_string, imdb_id=imdb_id, explicit_imdb=explicit_imdb)
-    if found:
-        return _attach_review(found[0], title, found[1], hints, year)
+            if found_tmdb_id:
+                movie = await tmdb.details("movie", found_tmdb_id)
+                if movie:
+                    LOGGER.info(f"[MOVIE] TMDB hit for '{title}' (year={year})")
+                    payload = tmdb.build_movie_payload(movie, quality, encoded_string)
+                    return _attach_review(payload, title, tmdb_entry, hints, year) if tmdb_entry else payload
+
+        elif provider == "cinemeta":
+            if cinemeta_checked:
+                found = cinemeta_cache
+            else:
+                found = await _cinemeta_movie(
+                    title, year, quality, encoded_string, imdb_id=imdb_id, explicit_imdb=explicit_imdb
+                )
+            if found:
+                return _attach_review(found[0], title, found[1], hints, year)
+
+        elif provider == "tvdb":
+            try:
+                result = await tvdb.fetch_movie_metadata(title, encoded_string, year=year, quality=quality)
+                if result:
+                    LOGGER.info(f"[MOVIE] TVDB hit for '{title}' (year={year})")
+                    return result
+            except Exception as e:
+                LOGGER.warning(f"[MOVIE] TVDB error for '{title}': {e}")
 
     LOGGER.info(f"[MOVIE] No metadata for '{title}' (year={year})")
     return None
@@ -169,7 +199,7 @@ async def _cinemeta_movie(title, year, quality, encoded_string, imdb_id=None, ex
     return None
 
 
-# ── Series: TVDB > Cinemeta > TMDB ────────────────────────────────────────────
+# ── Series (default: TVDB > Cinemeta > TMDB) ─────────────────────────────────
 
 async def _tvdb_series(title, season, episode, encoded_string, year, quality, hints, check_episode):
     info: dict = {}
@@ -213,7 +243,7 @@ async def _cinemeta_series(title, season, episode, encoded_string, year, quality
         return {"payload": payload, "chosen": chosen, "episode_missing": missing}
     except Exception as e:
         LOGGER.warning(f"Cinemeta TV fetch failed [{title}]: {e}")
-        return None
+    return None
 
 
 async def _tmdb_series(title, season, episode, encoded_string, year, quality, hints, check_episode,
@@ -273,31 +303,43 @@ async def resolve_series(
     check_episode = not absolute
     tried: list = []
 
-    # 1) TVDB
-    entry = await _tvdb_series(title, season, episode, encoded_string, year, quality, hints, check_episode)
-    if entry:
-        if _settled(entry, hints):
-            return _attach_review(entry["payload"], title, entry, hints, year, season, episode)
-        tried.append(entry)
+    chain = SettingsManager.current().series_meta_providers
+    for provider in chain:
+        best_so_far = max(tried, key=lambda e: _rank(e, hints)) if tried else None
 
-    # 2) Cinemeta: only useful for a missing/near-name match (it knows no language)
-    needs_name_or_episode = not tried or not is_exact(tried[0]["chosen"]) or tried[0].get("episode_missing")
-    if needs_name_or_episode:
-        LOGGER.info(f"[SERIES] TVDB {'weak' if tried else 'miss'} for '{title}' -> Cinemeta")
-        entry = await _cinemeta_series(title, season, episode, encoded_string, year, quality, check_episode, imdb_id)
-        if entry:
-            if not tried and _settled(entry, hints):
-                return _attach_review(entry["payload"], title, entry, hints, year, season, episode)
-            tried.append(entry)
+        if provider == "tvdb":
+            entry = await _tvdb_series(title, season, episode, encoded_string, year, quality, hints, check_episode)
+            if entry:
+                if not tried and _settled(entry, hints):
+                    return _attach_review(entry["payload"], title, entry, hints, year, season, episode)
+                tried.append(entry)
 
-    # 3) TMDB (also checks for an Indian same-name title when the hint disagrees with TVDB)
-    best_so_far = max(tried, key=lambda e: _rank(e, hints)) if tried else None
-    LOGGER.info(f"[SERIES] {'checking' if tried else 'Cinemeta miss for'} '{title}' -> TMDB")
-    entry = await _tmdb_series(
-        title, season, episode, encoded_string, year, quality, hints, check_episode, beat=best_so_far,
-    )
-    if entry:
-        tried.append(entry)
+        elif provider == "cinemeta":
+            #----- Only useful for a missing/near-name match (Cinemeta knows no language)
+            needs_name_or_episode = (
+                not best_so_far
+                or not is_exact(best_so_far["chosen"])
+                or best_so_far.get("episode_missing")
+            )
+            if needs_name_or_episode:
+                LOGGER.info(f"[SERIES] {'weak' if tried else 'miss'} for '{title}' -> Cinemeta")
+                entry = await _cinemeta_series(
+                    title, season, episode, encoded_string, year, quality, check_episode, imdb_id
+                )
+                if entry:
+                    if not tried and _settled(entry, hints):
+                        return _attach_review(entry["payload"], title, entry, hints, year, season, episode)
+                    tried.append(entry)
+
+        elif provider == "tmdb":
+            LOGGER.info(f"[SERIES] {'checking' if tried else 'miss for'} '{title}' -> TMDB")
+            entry = await _tmdb_series(
+                title, season, episode, encoded_string, year, quality, hints, check_episode, beat=best_so_far,
+            )
+            if entry:
+                if not tried and _settled(entry, hints):
+                    return _attach_review(entry["payload"], title, entry, hints, year, season, episode)
+                tried.append(entry)
 
     if not tried:
         LOGGER.info(f"[SERIES] No metadata for '{title}' S{season:02d}E{episode:02d}")
@@ -309,7 +351,7 @@ async def resolve_series(
     return _attach_review(best["payload"], title, best, hints, year, season, episode, others=others)
 
 
-# ── Anime: Kitsu > TVDB > TMDB > Cinemeta ─────────────────────────────────────
+# ── Anime (default: Kitsu > TVDB > TMDB > Cinemeta) ──────────────────────────
 
 #----- Among same-name entries prefer the Japanese original (not "Shin Chan (2006)", an English dub entry)
 _ANIME_HINTS = {"prefer_langs": {"jpn", "ja"}}
@@ -324,78 +366,85 @@ async def resolve_anime_tv(
     quality=None,
     absolute: bool = False,
 ) -> Optional[dict]:
-    """Resolve anime episode metadata.
+    """Resolve anime episode metadata using the configured anime provider chain.
 
     absolute=True (or season is None): orphan/absolute numbering
     e.g. "One Piece 1223 720.mkv" → Kitsu absolute episode 1223.
     """
     absolute = bool(absolute or season is None)
     label = f"E{episode}" if absolute else f"S{int(season):02d}E{int(episode):02d}"
-
-    # 1) Kitsu (native absolute-episode support via ani.zip)
-    try:
-        result = await kitsu.fetch_anime_tv(
-            title, season, episode, encoded_string,
-            year=year, quality=quality, absolute=absolute,
-        )
-        if result:
-            LOGGER.info(f"[ANIME] Kitsu hit for '{title}' {label}")
-            return result
-    except Exception as e:
-        LOGGER.warning(f"[ANIME] Kitsu error for '{title}': {e}")
-
-    # For absolute episodes without a mapped season, use season 1 + absolute number
-    # so downstream providers and Stremio still get a valid S/E pair.
     use_season = 1 if absolute else int(season)
     use_episode = int(episode)
 
-    # 2) TVDB
-    try:
-        result = await tvdb.fetch_series_metadata(
-            title, use_season, use_episode, encoded_string, year=year, quality=quality, hints=_ANIME_HINTS,
-        )
-        if result:
-            if absolute:
-                result["season_number"] = result.get("season_number") or use_season
-                result["episode_number"] = use_episode
-                result["absolute_episode"] = use_episode
-            LOGGER.info(f"[ANIME] TVDB hit for '{title}' {label}")
-            return result
-    except Exception as e:
-        LOGGER.warning(f"[ANIME] TVDB error for '{title}': {e}")
-
-    # 3) TMDB
-    hit = await tmdb.safe_search(title, "tv", year, hints=_ANIME_HINTS)
-    if hit:
-        tv = await tmdb.details("tv", hit.id)
-        if tv:
-            ep = None if absolute else await tmdb.episode_details(hit.id, use_season, use_episode)
-            LOGGER.info(f"[ANIME] TMDB hit for '{title}' {label}")
-            payload = tmdb.build_tv_payload(tv, ep, use_season, use_episode, quality, encoded_string)
-            if absolute:
-                payload["absolute_episode"] = use_episode
-                if not payload.get("episode_title") or payload["episode_title"].startswith("S"):
-                    payload["episode_title"] = f"Episode {use_episode}"
-            return payload
-
-    # 4) Cinemeta (least priority)
-    imdb_id = await cinemeta.safe_search(title, "tvSeries", year)
-    if imdb_id:
-        try:
-            detail = await cinemeta.cached_detail(imdb_id, "tvSeries")
-            ep = {} if absolute else await cinemeta.cached_season(imdb_id, use_season, use_episode)
-            if detail:
-                LOGGER.info(f"[ANIME] Cinemeta hit for '{title}' {label}")
-                payload = cinemeta.build_tv_payload(
-                    detail, ep or {}, imdb_id, title, use_season, use_episode, quality, encoded_string
+    chain = SettingsManager.current().anime_meta_providers
+    for provider in chain:
+        if provider == "kitsu":
+            try:
+                result = await kitsu.fetch_anime_tv(
+                    title, season, episode, encoded_string,
+                    year=year, quality=quality, absolute=absolute,
                 )
-                if absolute:
-                    payload["absolute_episode"] = use_episode
-                    if not (ep or {}).get("title"):
-                        payload["episode_title"] = f"Episode {use_episode}"
-                return payload
-        except Exception as e:
-            LOGGER.warning(f"[ANIME] Cinemeta error for '{title}': {e}")
+                if result:
+                    LOGGER.info(f"[ANIME] Kitsu hit for '{title}' {label}")
+                    return result
+            except Exception as e:
+                LOGGER.warning(f"[ANIME] Kitsu error for '{title}': {e}")
+
+        elif provider == "tvdb":
+            try:
+                result = await tvdb.fetch_series_metadata(
+                    title, use_season, use_episode, encoded_string,
+                    year=year, quality=quality, hints=_ANIME_HINTS, absolute=absolute,
+                )
+                if result:
+                    if absolute:
+                        result["season_number"] = result.get("season_number") or use_season
+                        result["episode_number"] = result.get("episode_number") or use_episode
+                        result["absolute_episode"] = use_episode
+                    LOGGER.info(f"[ANIME] TVDB hit for '{title}' {label}")
+                    return result
+            except Exception as e:
+                LOGGER.warning(f"[ANIME] TVDB error for '{title}': {e}")
+
+        elif provider == "tmdb":
+            hit = await tmdb.safe_search(title, "tv", year, hints=_ANIME_HINTS)
+            if hit:
+                tv = await tmdb.details("tv", hit.id)
+                if tv:
+                    ep = None if absolute else await tmdb.episode_details(hit.id, use_season, use_episode)
+                    LOGGER.info(f"[ANIME] TMDB hit for '{title}' {label}")
+                    payload = tmdb.build_tv_payload(tv, ep, use_season, use_episode, quality, encoded_string)
+                    if absolute:
+                        payload["absolute_episode"] = use_episode
+                        if not payload.get("episode_title") or payload["episode_title"].startswith("S"):
+                            payload["episode_title"] = f"Episode {use_episode}"
+                    return payload
+
+        elif provider == "cinemeta":
+            imdb_id = await cinemeta.safe_search(title, "tvSeries", year)
+            if imdb_id:
+                try:
+                    detail = await cinemeta.cached_detail(imdb_id, "tvSeries")
+                    if detail:
+                        mapped_season, mapped_episode = use_season, use_episode
+                        ep = {}
+                        if absolute:
+                            resolved = await cinemeta.resolve_absolute_episode(imdb_id, use_episode)
+                            if resolved:
+                                mapped_season, mapped_episode, ep = resolved
+                        else:
+                            ep = await cinemeta.cached_season(imdb_id, use_season, use_episode) or {}
+                        LOGGER.info(f"[ANIME] Cinemeta hit for '{title}' {label}")
+                        payload = cinemeta.build_tv_payload(
+                            detail, ep, imdb_id, title, mapped_season, mapped_episode, quality, encoded_string
+                        )
+                        if absolute:
+                            payload["absolute_episode"] = use_episode
+                            if not ep.get("title"):
+                                payload["episode_title"] = f"Episode {use_episode}"
+                        return payload
+                except Exception as e:
+                    LOGGER.warning(f"[ANIME] Cinemeta error for '{title}': {e}")
 
     LOGGER.info(f"[ANIME] No metadata for '{title}' {label}")
     return None
@@ -407,42 +456,44 @@ async def resolve_anime_movie(
     year=None,
     quality=None,
 ) -> Optional[dict]:
-    # 1) Kitsu
-    try:
-        result = await kitsu.fetch_anime_movie(title, encoded_string, year=year, quality=quality)
-        if result:
-            LOGGER.info(f"[ANIME] Kitsu movie hit for '{title}'")
-            return result
-    except Exception as e:
-        LOGGER.warning(f"[ANIME] Kitsu movie error for '{title}': {e}")
+    chain = SettingsManager.current().anime_meta_providers
+    for provider in chain:
+        if provider == "kitsu":
+            try:
+                result = await kitsu.fetch_anime_movie(title, encoded_string, year=year, quality=quality)
+                if result:
+                    LOGGER.info(f"[ANIME] Kitsu movie hit for '{title}'")
+                    return result
+            except Exception as e:
+                LOGGER.warning(f"[ANIME] Kitsu movie error for '{title}': {e}")
 
-    # 2) TVDB
-    try:
-        result = await tvdb.fetch_movie_metadata(title, encoded_string, year=year, quality=quality)
-        if result:
-            LOGGER.info(f"[ANIME] TVDB movie hit for '{title}'")
-            return result
-    except Exception as e:
-        LOGGER.warning(f"[ANIME] TVDB movie error for '{title}': {e}")
+        elif provider == "tvdb":
+            try:
+                result = await tvdb.fetch_movie_metadata(title, encoded_string, year=year, quality=quality)
+                if result:
+                    LOGGER.info(f"[ANIME] TVDB movie hit for '{title}'")
+                    return result
+            except Exception as e:
+                LOGGER.warning(f"[ANIME] TVDB movie error for '{title}': {e}")
 
-    # 3) TMDB
-    hit = await tmdb.safe_search(title, "movie", year)
-    if hit:
-        movie = await tmdb.details("movie", hit.id)
-        if movie:
-            LOGGER.info(f"[ANIME] TMDB movie hit for '{title}'")
-            return tmdb.build_movie_payload(movie, quality, encoded_string)
+        elif provider == "tmdb":
+            hit = await tmdb.safe_search(title, "movie", year)
+            if hit:
+                movie = await tmdb.details("movie", hit.id)
+                if movie:
+                    LOGGER.info(f"[ANIME] TMDB movie hit for '{title}'")
+                    return tmdb.build_movie_payload(movie, quality, encoded_string)
 
-    # 4) Cinemeta
-    imdb_id = await cinemeta.safe_search(title, "movie", year)
-    if imdb_id:
-        try:
-            detail = await cinemeta.cached_detail(imdb_id, "movie")
-            if detail:
-                LOGGER.info(f"[ANIME] Cinemeta movie hit for '{title}'")
-                return cinemeta.build_movie_payload(detail, imdb_id, title, quality, encoded_string)
-        except Exception as e:
-            LOGGER.warning(f"[ANIME] Cinemeta movie error for '{title}': {e}")
+        elif provider == "cinemeta":
+            imdb_id = await cinemeta.safe_search(title, "movie", year)
+            if imdb_id:
+                try:
+                    detail = await cinemeta.cached_detail(imdb_id, "movie")
+                    if detail:
+                        LOGGER.info(f"[ANIME] Cinemeta movie hit for '{title}'")
+                        return cinemeta.build_movie_payload(detail, imdb_id, title, quality, encoded_string)
+                except Exception as e:
+                    LOGGER.warning(f"[ANIME] Cinemeta movie error for '{title}': {e}")
 
     LOGGER.info(f"[ANIME] No movie metadata for '{title}'")
     return None
