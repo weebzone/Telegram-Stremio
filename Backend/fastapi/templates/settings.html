@@ -350,6 +350,33 @@
                     placeholder="master">
             </div>
         </div>
+        <hr class="divider">
+        <div class="grid-2">
+            <div>
+                <label class="s-label" for="movie_meta_providers">Movie Metadata Priority</label>
+                <input type="text" id="movie_meta_providers" class="s-input"
+                    value="{{ (settings.movie_meta_providers or ['tmdb', 'cinemeta']) | join(', ') }}"
+                    placeholder="tmdb, cinemeta (optional: tvdb)" spellcheck="false">
+            </div>
+            <div>
+                <label class="s-label" for="series_meta_providers">Series Metadata Priority</label>
+                <input type="text" id="series_meta_providers" class="s-input"
+                    value="{{ (settings.series_meta_providers or ['tvdb', 'cinemeta', 'tmdb']) | join(', ') }}"
+                    placeholder="tvdb, cinemeta, tmdb" spellcheck="false">
+            </div>
+            <div>
+                <label class="s-label" for="anime_meta_providers">Anime Metadata Priority</label>
+                <input type="text" id="anime_meta_providers" class="s-input"
+                    value="{{ (settings.anime_meta_providers or ['kitsu', 'tvdb', 'tmdb', 'cinemeta']) | join(', ') }}"
+                    placeholder="kitsu, tvdb, tmdb, cinemeta" spellcheck="false">
+            </div>
+            <div>
+                <label class="s-label" for="anime_episode_map_order">Anime Episode Mapping Order</label>
+                <input type="text" id="anime_episode_map_order" class="s-input"
+                    value="{{ (settings.anime_episode_map_order or ['anime_lists', 'anibridge', 'tvdb', 'cinemeta']) | join(', ') }}"
+                    placeholder="anime_lists, anibridge, tvdb, cinemeta" spellcheck="false">
+            </div>
+        </div>
     </div>
 
     <!-- ── Poster Provider ─────────────────────────────────────────────── -->
@@ -1772,6 +1799,12 @@ async function saveSettings() {
     btn.disabled  = true;
     label.textContent = 'Saving…';
 
+    const parseProviderList = (id) => {
+        const el = document.getElementById(id);
+        if (!el) return undefined;
+        return el.value.split(',').map(v => v.trim().toLowerCase()).filter(Boolean);
+    };
+
     const payload = {
         replace_mode:                  document.getElementById('replace_mode').checked,
         duplicate_protection:          document.getElementById('duplicate_protection').checked,
@@ -1781,6 +1814,10 @@ async function saveSettings() {
         session_secret:                document.getElementById('session_secret').value,  // blank = keep
         tmdb_api:                      document.getElementById('tmdb_api').value.trim(),
         tvdb_api:                      (document.getElementById('tvdb_api') || {}).value?.trim() || '',
+        movie_meta_providers:          parseProviderList('movie_meta_providers'),
+        series_meta_providers:         parseProviderList('series_meta_providers'),
+        anime_meta_providers:          parseProviderList('anime_meta_providers'),
+        anime_episode_map_order:       parseProviderList('anime_episode_map_order'),
         base_url:                      document.getElementById('base_url').value.trim(),
         better_poster_enabled:         document.getElementById('better_poster_enabled').checked,
         better_poster:                 document.getElementById('better_poster').value.trim(),
@@ -1955,6 +1992,14 @@ function renderSettings(s) {
     document.getElementById('admin_password').value = '';  // never re-fill password
     document.getElementById('tmdb_api').value = s.tmdb_api || '';
     if (document.getElementById('tvdb_api')) document.getElementById('tvdb_api').value = s.tvdb_api || '';
+    const setProviderList = (id, arr) => {
+        const el = document.getElementById(id);
+        if (el && Array.isArray(arr)) el.value = arr.join(', ');
+    };
+    setProviderList('movie_meta_providers', s.movie_meta_providers);
+    setProviderList('series_meta_providers', s.series_meta_providers);
+    setProviderList('anime_meta_providers', s.anime_meta_providers);
+    setProviderList('anime_episode_map_order', s.anime_episode_map_order);
     document.getElementById('base_url').value = s.base_url || '';
     document.getElementById('better_poster_enabled').checked = !!s.better_poster_enabled;
     document.getElementById('better_poster').value = s.better_poster || '';
