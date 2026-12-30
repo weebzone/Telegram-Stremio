@@ -453,7 +453,7 @@ async def _tvdb_series_english(tvdb_id: int) -> dict:
         from Backend.helper.metadata.providers import tvdb as tvdb_mod
         if not tvdb_mod.tvdb_api_key():
             return {}
-        series = await tvdb_mod.series_details(int(tvdb_id))
+        series = await tvdb_mod.series_extended(int(tvdb_id))
         if not series:
             return {}
         overview = (series.get("overview") or "").strip()
@@ -683,7 +683,7 @@ async def _resolve_series_art(payload: dict, tvdb_id, tmdb_id) -> dict:
         try:
             from Backend.helper.metadata.providers import tvdb as tvdb_mod
             if tvdb_mod.tvdb_api_key():
-                series = await tvdb_mod.series_details(int(tvdb_id))
+                series = await tvdb_mod.series_extended(int(tvdb_id))               
                 if series:
                     artworks = series.get("artworks") or []
                     if need_poster:

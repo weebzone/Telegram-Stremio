@@ -181,6 +181,25 @@ async def cached_series_episodes(imdb_id: str) -> Dict[Tuple[int, int], Dict[str
         LOGGER.warning(f"Cinemeta episode list unavailable for {imdb_id}: {e}")
         return {}
 
+async def resolve_absolute_episode(
+    imdb_id: str,
+    absolute: int,
+) -> Optional[Tuple[int, int, Dict[str, Any]]]:
+    """Map a 1-based absolute episode index to (season, episode, ep_meta) using Cinemeta."""
+    abs_n = int(absolute)
+    if not imdb_id or abs_n < 1:
+        return None
+    ep_map = await cached_series_episodes(imdb_id)
+    if not ep_map:
+        return None
+    regular = sorted(
+        ((int(s), int(e), meta) for (s, e), meta in ep_map.items() if int(s) > 0 and int(e) > 0),
+        key=lambda item: (item[0], item[1]),
+    )
+    if abs_n > len(regular):
+        return None
+    return regular[abs_n - 1]
+
 
 async def safe_search(title: str, type_: str, year: Optional[int] = None) -> str | None:
     """Return best-matching IMDb id or None."""

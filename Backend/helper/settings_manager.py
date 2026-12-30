@@ -10,8 +10,45 @@ from Backend.logger import LOGGER
 
 LOW_QUALITY_UPLOAD_MODES = ("off", "skip", "skip_notify")
 
+#----- Allowed metadata provider keys and default priority chains
+MOVIE_META_PROVIDERS = ("tmdb", "cinemeta", "tvdb")
+SERIES_META_PROVIDERS = ("tvdb", "cinemeta", "tmdb")
+ANIME_META_PROVIDERS = ("kitsu", "tvdb", "tmdb", "cinemeta")
+ANIME_EPISODE_MAP_SOURCES = ("anime_lists", "anibridge", "tvdb", "cinemeta")
+
+DEFAULT_MOVIE_META_PROVIDERS = ["tmdb", "cinemeta"]
+DEFAULT_SERIES_META_PROVIDERS = ["tvdb", "cinemeta", "tmdb"]
+DEFAULT_ANIME_META_PROVIDERS = ["kitsu", "tvdb", "tmdb", "cinemeta"]
+DEFAULT_ANIME_EPISODE_MAP_ORDER = ["anime_lists", "anibridge", "tvdb", "cinemeta"]
+
+
+def normalize_provider_chain(
+    value: Any,
+    allowed: tuple[str, ...],
+    default: List[str],
+) -> List[str]:
+    """Validate and deduplicate an ordered provider list, falling back to default."""
+    if isinstance(value, str):
+        items = [part.strip().lower() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        items = [str(part).strip().lower() for part in value if str(part).strip()]
+    else:
+        return list(default)
+
+    seen = set()
+    cleaned: List[str] = []
+    for item in items:
+        if item in allowed and item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    return cleaned or list(default)
+
 #----- Default values (used when nothing exists in the DB yet)
 _DEFAULTS: Dict[str, Any] = {
+    "movie_meta_providers": list(DEFAULT_MOVIE_META_PROVIDERS),
+    "series_meta_providers": list(DEFAULT_SERIES_META_PROVIDERS),
+    "anime_meta_providers": list(DEFAULT_ANIME_META_PROVIDERS),
+    "anime_episode_map_order": list(DEFAULT_ANIME_EPISODE_MAP_ORDER),
     "replace_mode": True,
     "duplicate_protection": False,
     "hide_catalog": False,
@@ -108,6 +145,38 @@ class Settings:
         self._d = merged
 
     #----- Booleans
+    @property
+    def movie_meta_providers(self) -> List[str]:
+        return normalize_provider_chain(
+            self._d.get("movie_meta_providers"),
+            MOVIE_META_PROVIDERS,
+            DEFAULT_MOVIE_META_PROVIDERS,
+        )
+
+    @property
+    def series_meta_providers(self) -> List[str]:
+        return normalize_provider_chain(
+            self._d.get("series_meta_providers"),
+            SERIES_META_PROVIDERS,
+            DEFAULT_SERIES_META_PROVIDERS,
+        )
+
+    @property
+    def anime_meta_providers(self) -> List[str]:
+        return normalize_provider_chain(
+            self._d.get("anime_meta_providers"),
+            ANIME_META_PROVIDERS,
+            DEFAULT_ANIME_META_PROVIDERS,
+        )
+
+    @property
+    def anime_episode_map_order(self) -> List[str]:
+        return normalize_provider_chain(
+            self._d.get("anime_episode_map_order"),
+            ANIME_EPISODE_MAP_SOURCES,
+            DEFAULT_ANIME_EPISODE_MAP_ORDER,
+        )
+    
     @property
     def replace_mode(self) -> bool:
         return bool(self._d["replace_mode"])
